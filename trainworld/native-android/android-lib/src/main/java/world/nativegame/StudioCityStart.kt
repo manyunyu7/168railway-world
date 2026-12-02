@@ -316,12 +316,17 @@ internal object StudioCityStart {
                 }
                 activity.runOnUiThread { markMap(0); markNetwork(0); markWorld(1) }
                 StudioNewGame.prepare(source, city.id, sandbox)
+            }.mapCatching {
+                // Import here, not on the UI thread: it opens the new world to check it (seconds for
+                // Seluruh Indonesia, ANR `Engine.open`). Skipped when cancelled or signed out meanwhile.
+                check(!Thread.currentThread().isInterrupted && owner(activity) == account) { "Dibatalkan." }
+                WorldDocuments.import(activity, it, title, city.id, account)
             }
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed || !progress.isShowing || worker.isInterrupted) return@runOnUiThread
                 progress.dismiss()
                 if (owner(activity) != account) return@runOnUiThread
-                result.mapCatching { WorldDocuments.import(activity, it, title, city.id, account) }
+                result
                     .onSuccess { WorldVisit.started(activity, it.id, city.id, sandbox, scenario) }
                     .mapCatching(onWorldReady)
                     .onFailure { error ->

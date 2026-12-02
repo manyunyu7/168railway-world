@@ -182,7 +182,9 @@ pub extern "system" fn Java_world_nativegame_CitySurface_project(
 pub extern "system" fn Java_world_nativegame_CitySurface_fork(
     _: JNIEnv, _: JClass, source: jlong,
 ) -> jlong {
-    let src = unsafe { &*(source as *const World) };
+    // 0 when the world was closed meanwhile (a checkpoint landing after the screen left): it was
+    // dereferenced as is, SIGSEGV in `CitySurface.fork` on 2.0.18
+    let Some(src) = (unsafe { (source as *const World).as_ref() }) else { return 0 };
     let origin = src.api.frame_origin();
     let mut candidate = World::sandbox("", origin[0], origin[1]);
     candidate.api.set_empty_frame(src.api.frame_kind());

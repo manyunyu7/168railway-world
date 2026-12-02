@@ -12,7 +12,7 @@
 
 use super::boarding::Boarding;
 use super::bridge;
-use super::cost::{BlockIndex, ClassGrid, GeoMask, MaskSet, NoWater, RunMask, TransformedMask, UnionMask, WaterMask, WorldWater};
+use super::cost::{BlockIndex, ClassGrid, GeoMask, MaskSet, NoWater, RunMask, Terrain, TransformedMask, UnionMask, WaterMask, WorldWater};
 use super::frame::FrameKind;
 use super::geom::{self, design_radii, GeomIssue, Pi};
 use super::net::{CrossKind, EdgeData, GroupLook, Issue, LineData, LoopKind, Network, NodeData, StationData, Weekend};
@@ -198,6 +198,13 @@ fn split_eras(bytes: &[u8]) -> (&[u8], Option<(&[u8], bool)>) {
         Some(start) => (&bytes[..start], Some((&bytes[start..n - 8], phases))),
         None => (bytes, None),
     }
+}
+
+/// A world's city surface taken for a copy finished on another thread ([`TrackApi::city_surface`]).
+pub struct CitySurfaceCopy {
+    terrain: Terrain,
+    rasters: Vec<PackWater>,
+    world_water: Option<Arc<RunMask>>,
 }
 
 /// A pack's water raster and the origin of the pack's own frame.
@@ -2119,9 +2126,20 @@ impl TrackApi {
 
     /// Install the same immutable zone data on a native transactional edit candidate.
     pub fn copy_city_surface_from(&mut self, source: &Self) {
-        self.w.net.terrain = source.w.net.terrain.clone();
-        self.rasters.clone_from(&source.rasters);
-        self.world_water.clone_from(&source.world_water);
+        self.apply_city_surface(source.city_surface());
+    }
+
+    /// The city surface (terrain, water rasters) copied off this world: cheap, so the live world
+    /// can give it on its own thread and a copy finish ([`Self::apply_city_surface`]) elsewhere.
+    pub fn city_surface(&self) -> CitySurfaceCopy {
+        CitySurfaceCopy { terrain: self.w.net.terrain.clone(), rasters: self.rasters.clone(), world_water: self.world_water.clone() }
+    }
+
+    /// Put a copied city surface on this world and derive its water (the costly half).
+    pub fn apply_city_surface(&mut self, surface: CitySurfaceCopy) {
+        self.w.net.terrain = surface.terrain;
+        self.rasters = surface.rasters;
+        self.world_water = surface.world_water;
         if !self.rasters.is_empty() || self.world_water.is_some() {
             self.rebuild_water();
         }

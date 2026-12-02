@@ -43,6 +43,12 @@ internal typealias PanelEdit = ((Double) -> Unit) -> Unit
 internal object Engine {
     init { System.loadLibrary("world_native") }
     @JvmStatic external fun forkCandidate(handle: Long, clock: Double, roadDir: String): Long
+    /** forkCandidate in two halves: the seed (save + city surface) on the UI thread, which owns the
+     *  world, and [forkFinish] (reopen + water, the costly half) on a worker. A seed is consumed by
+     *  forkFinish or released by [forkDrop]. */
+    @JvmStatic external fun forkSeed(handle: Long, clock: Double): Long
+    @JvmStatic external fun forkFinish(seed: Long, roadDir: String): Long
+    @JvmStatic external fun forkDrop(seed: Long)
     @JvmStatic external fun requiredRoads(handle: Long, points: DoubleArray): String
     @JvmStatic external fun workshop(): Long
     @JvmStatic external fun build(handle: Long, points: DoubleArray, name: String, clock: Double, mode: Int, bends: DoubleArray): String
@@ -1623,7 +1629,7 @@ class NativeWorldActivity : Activity() {
         val spec=plan
         map.draftShape=if(spec.tool in setOf(BuildTool.RAIL,BuildTool.LINE)) emptyList() else null
         if(spec.tool==BuildTool.BUS) return BusDraft.route(this,draftWorker,map,status,dockTitle,spec.specification,RoadTileStore.directory(this),
-            { Engine.forkCandidate(handle,clock,RoadTileStore.directory(this).absolutePath) }) { !closed && drawing && version==draftVersion }
+            { Engine.forkSeed(handle,clock) }) { !closed && drawing && version==draftVersion }
         if(map.draftShape==null || map.draft.size<2) return
         val profile=pointProfile.toDoubleArray()
         val coords=map.draft.flatMap { listOf(it.x.toDouble(),it.y.toDouble()) }.toDoubleArray()
@@ -1632,9 +1638,12 @@ class NativeWorldActivity : Activity() {
             if(closed || !drawing || version!=draftVersion) return@postDelayed
             val directory=RoadTileStore.directory(this)
             val time=clock
-            val candidate=Engine.forkCandidate(handle,time,directory.absolutePath)
-            if(candidate==0L) return@postDelayed
+            val seed=Engine.forkSeed(handle,time)
+            if(seed==0L) return@postDelayed
             draftWorker.execute {
+                if(version!=draftVersion) { Engine.forkDrop(seed); return@execute }
+                val candidate=Engine.forkFinish(seed,directory.absolutePath)
+                if(candidate==0L) return@execute
                 if(version!=draftVersion) { Engine.close(candidate); return@execute }
                 val result=try {
                     val raw=if(spec.tool==BuildTool.LINE) NativeRailLine.create(candidate,order,spec.name,time,spec.vehicle,false)
@@ -1759,15 +1768,17 @@ class NativeWorldActivity : Activity() {
         val spec=plan; val time=clock; val source=handle
         val before=Engine.save(source,time)
         val directory=RoadTileStore.directory(this)
-        val candidate=Engine.forkCandidate(source,time,directory.absolutePath)
-        if(candidate==0L) { status.text="Rencana rel belum dapat dibuka."; return }
+        val seed=Engine.forkSeed(source,time)
+        if(seed==0L) { status.text="Rencana rel belum dapat dibuka."; return }
         val coords=map.draft.flatMap { listOf(it.x.toDouble(),it.y.toDouble()) }.toDoubleArray()
         val profile=pointProfile.toDoubleArray()
         val version=++draftVersion
         placingRail=true; updateControls()
         WorldSound.play(WorldSound.Kind.SNAP)
         draftWorker.execute {
+            val candidate=Engine.forkFinish(seed,directory.absolutePath)
             val result=runCatching {
+                check(candidate!=0L) { "Rencana rel belum dapat dibuka." }
                 if(spec.wireKind in setOf(2,10,11)) RoadTileStore.prepare(directory,Engine.requiredRoads(candidate,coords))
                 val built=JSONObject(NativeConstruction.rail(candidate,coords,spec.level,spec.wireKind,spec.tracks,
                     time,true,spec.speed,spec.flySpeed,spec.autoRamp,spec.flying,spec.radius,true,false,profile))
@@ -1900,15 +1911,17 @@ class NativeWorldActivity : Activity() {
         val curves=bends.flatMap { (leg,p) -> listOf(leg.toDouble(),p.x.toDouble(),p.y.toDouble()) }.toDoubleArray()
         val editTime=clock
         val directory=RoadTileStore.directory(this)
-        val candidate=Engine.forkCandidate(handle,clock,directory.absolutePath)
-        if(candidate==0L) { status.text="Rancangan belum dapat dihitung."; return }
+        val seed=Engine.forkSeed(handle,clock)
+        if(seed==0L) { status.text="Rancangan belum dapat dihitung."; return }
         val quote=MapQuote(draftKey(),spec,Engine.save(handle,clock),handle)
         mapQuote=quote
         status.text=if(spec.tool==BuildTool.BUS) "Menghitung lintasan jalan dan biaya…" else "Menghitung biaya…"
         updateControls()
         // Only this worker touches the candidate until it hands ownership back to the UI.
         Thread({
+            val candidate=Engine.forkFinish(seed,directory.absolutePath)
             val result=runCatching {
+                check(candidate!=0L) { "Rancangan belum dapat dihitung." }
                 val balanceBefore=NativeFinance.balance(candidate,editTime)
                 val json=when(spec.tool) {
                     BuildTool.RAIL -> error("Konfirmasi rel dilakukan di peta.")
@@ -2075,6 +2088,7 @@ class NativeWorldActivity : Activity() {
         updateControls()
         status.text = "Memulihkan ${target.label}…"
         val surface = CitySurface.fork(handle)
+        if (surface == 0L) { restoringEdit = false; updateControls(); return }
         val surfaceAt = surfaceVersion
         executor.execute {
             var candidate = 0L
@@ -2257,9 +2271,13 @@ class NativeWorldActivity : Activity() {
         runtime.snapshot(pause) { result ->
             result.onFailure { done(it.localizedMessage ?: "Snapshot simulasi tidak tersedia.") }
                 .onSuccess { bytes ->
+                    // the screen may have closed its world while the snapshot was out (SIGSEGV in
+                    // CitySurface.fork on 2.0.18): nothing to open it into
+                    if (closed || handle == 0L) { done("Dunia sudah ditutup."); return@onSuccess }
                     // the opened cities' terrain and water go to the new world on the worker: copying
                     // them rebuilds its network, seconds for Seluruh Indonesia (ANR on the UI thread)
                     val surface = CitySurface.fork(handle)
+                    if (surface == 0L) { done("Dunia sudah ditutup."); return@onSuccess }
                     val surfaceAt = surfaceVersion
                     // the map still draws the last checkpoint's world when nothing loaded it since
                     val drawn = committedDrawing.takeIf { committedVersion == map.trainNetworkVersion }
@@ -2448,9 +2466,11 @@ class NativeWorldActivity : Activity() {
             }
             if (id in detailedSurfaces) return
         }
+        if (closed || handle == 0L) return
+        val candidate = CitySurface.fork(handle)
+        if (candidate == 0L) return
         loadingSurface = true
         info.text = "Memuat peta ${cityStore.city(id).name}…"
-        val candidate = CitySurface.fork(handle)
         viewWorker.execute {
             val result = runCatching { CitySurface.load(candidate,cityStore.load(id)) }
             runOnUiThread {

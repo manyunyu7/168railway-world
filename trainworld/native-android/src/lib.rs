@@ -71,6 +71,25 @@ struct World {
     roads_dir: Option<std::path::PathBuf>,
 }
 
+/// A copy of the world begun on the UI thread ([`World::fork_seed`]) and finished anywhere.
+struct ForkSeed {
+    save: Vec<u8>,
+    clock: f64,
+    surface: trainworld_sim::track::wasm::CitySurfaceCopy,
+}
+
+impl ForkSeed {
+    fn finish(self) -> Option<World> {
+        let mut next = World::open(&self.save)?;
+        finance::tick(&mut next, self.clock);
+        // The transaction may change the network before this candidate becomes the live world.
+        next.operating = None;
+        next.header["clock"] = json!(self.clock);
+        next.api.apply_city_surface(self.surface);
+        Some(next)
+    }
+}
+
 impl World {
     fn open(input: &[u8]) -> Option<Self> {
         Self::open_with(input, TrackApi::new(-74., 40.7, true))
@@ -399,16 +418,18 @@ impl World {
     }
 
     fn edit_candidate(&self, clock: f64) -> Option<Self> {
+        self.fork_seed(clock)?.finish()
+    }
+
+    /// The live world's half of [`Self::edit_candidate`]: its save and city surface, taken on the
+    /// UI thread (the world is that thread's). The costly half, [`ForkSeed::finish`], may run on a
+    /// worker: opening the save again and deriving the water took the UI thread seconds on a big
+    /// world (ANR `Engine.forkCandidate`).
+    fn fork_seed(&self, clock: f64) -> Option<ForkSeed> {
         let clock = self.native_clock(clock);
         // Keep the last accounted time until the clone has booked the intervening interest.
         let accounted = self.header["clock"].as_f64().unwrap_or(clock);
-        let mut next = World::open(&self.save(accounted)?)?;
-        finance::tick(&mut next, clock);
-        // The transaction may change the network before this candidate becomes the live world.
-        next.operating = None;
-        next.header["clock"] = json!(clock);
-        next.api.copy_city_surface_from(&self.api);
-        Some(next)
+        Some(ForkSeed { save: self.save(accounted)?, clock, surface: self.api.city_surface() })
     }
 
     fn requires_studio_clock(&self) -> bool {
@@ -712,6 +733,35 @@ pub extern "system" fn Java_world_nativegame_Engine_forkCandidate(
     })();
     candidate.map_or(0, |v| Box::into_raw(Box::new(v)) as jlong)
 }
+/// The UI thread's half of `forkCandidate` (a save and the city surface); 0 if the world cannot
+/// be saved. Hand it to `forkFinish` (any thread) or `forkDrop`.
+#[no_mangle]
+pub extern "system" fn Java_world_nativegame_Engine_forkSeed(_: JNIEnv, _: JClass, handle: jlong, clock: jdouble) -> jlong {
+    unsafe { (handle as *const World).as_ref() }
+        .and_then(|w| w.fork_seed(clock))
+        .map_or(0, |seed| Box::into_raw(Box::new(seed)) as jlong)
+}
+/// Finish a `forkSeed` into a candidate world (consumes the seed): the costly half, for a worker.
+#[no_mangle]
+pub extern "system" fn Java_world_nativegame_Engine_forkFinish(mut env: JNIEnv, _: JClass, seed: jlong, dir: JString) -> jlong {
+    if seed == 0 {
+        return 0;
+    }
+    let seed = unsafe { Box::from_raw(seed as *mut ForkSeed) };
+    let directory: Option<String> = env.get_string(&dir).ok().map(Into::into);
+    let candidate = seed.finish().and_then(|mut next| {
+        next.roads_dir = Some(directory?.into());
+        Some(next)
+    });
+    candidate.map_or(0, |v| Box::into_raw(Box::new(v)) as jlong)
+}
+/// Drop a `forkSeed` that will not be finished.
+#[no_mangle]
+pub extern "system" fn Java_world_nativegame_Engine_forkDrop(_: JNIEnv, _: JClass, seed: jlong) {
+    if seed != 0 {
+        unsafe { drop(Box::from_raw(seed as *mut ForkSeed)) }
+    }
+}
 #[no_mangle]
 pub extern "system" fn Java_world_nativegame_Engine_build(
     mut env: JNIEnv,
@@ -994,5 +1044,29 @@ mod tests {
             p.len() / 3,
             clock
         );
+    }
+}
+
+#[cfg(test)]
+mod fork_seed_tests {
+    use super::*;
+
+    /// The split fork (seed on the UI thread, finish on a worker) makes the same candidate as the
+    /// one-step fork it replaces, and the seed survives the hop to another thread.
+    #[test]
+    fn a_seed_finished_on_another_thread_matches_the_one_step_fork() {
+        let mut w = World::workshop();
+        let t = 111600.;
+        w.build_service([0., 0.], [3500., 600.], "Hudson", t).unwrap();
+        let whole = w.edit_candidate(t).unwrap();
+        let seed = Box::into_raw(Box::new(w.fork_seed(t).unwrap())) as usize;
+        let split = std::thread::spawn(move || unsafe { Box::from_raw(seed as *mut ForkSeed) }.finish().map(|v| Box::into_raw(Box::new(v)) as usize))
+            .join()
+            .unwrap()
+            .map(|p| *unsafe { Box::from_raw(p as *mut World) })
+            .unwrap();
+        assert_eq!(whole.save(t), split.save(t));
+        assert_eq!(whole.header["clock"], split.header["clock"]);
+        assert!(split.operating.is_none());
     }
 }

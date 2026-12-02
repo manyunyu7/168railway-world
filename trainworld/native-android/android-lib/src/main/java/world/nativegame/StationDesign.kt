@@ -67,8 +67,8 @@ internal object StationDesign {
         var busy = false
         var previewed = false
         @Volatile var version = 0
-        /** The world copied on opening; only the worker touches it after that, and closes it. */
-        var base = 0L
+        /** The world copied on opening: begun on the UI thread, finished, used and closed only on the worker. */
+        @Volatile var base = 0L
         var drag = -1
         lateinit var panel: View
         lateinit var body: LinearLayout
@@ -91,8 +91,11 @@ internal object StationDesign {
         if (start.has("error")) { WorldSound.refused(activity, start.getString("error")); return }
         val forkNode = map.stops.firstOrNull { it.id == node }?.packedId ?: node
         val s = Session(activity, map, handle, node, forkNode, clock, start, transaction, changed, reopen)
-        // the one copy taken on the UI thread (the world is the UI thread's); taps fork it on the worker
-        s.base = Engine.forkCandidate(handle, clock, RoadTileStore.directory(activity).absolutePath)
+        // the one copy begun on the UI thread (the world is the UI thread's) and finished on the
+        // worker, where taps fork it (a whole fork here took the UI thread seconds on a big world)
+        val seed = Engine.forkSeed(handle, clock)
+        val directory = RoadTileStore.directory(activity).absolutePath
+        if (seed != 0L) worker.execute { s.base = Engine.forkFinish(seed, directory) }
         session = s
         buildPanel(s)
         frame(s)
@@ -114,10 +117,8 @@ internal object StationDesign {
         val s = session ?: return
         session = null
         s.version++
-        val base = s.base
-        s.base = 0L
-        // after any try still queued with it
-        if (base != 0L) worker.execute { Engine.close(base) }
+        // after any try still queued with it (the copy is the worker's)
+        worker.execute { val base = s.base; s.base = 0L; if (base != 0L) Engine.close(base) }
         (s.panel.parent as? ViewGroup)?.removeView(s.panel)
         if (restore && s.previewed) s.map.load(JSONObject(Engine.geometry(s.handle)), refit = false, keepTrainLoads = true)
         s.map.invalidate()
@@ -264,13 +265,13 @@ internal object StationDesign {
             return
         }
         val command = request(s)
-        val base = s.base
-        if (base == 0L) { s.busy = false; s.error = "Rancangan belum dapat dihitung."; render(s); return }
         val directory = RoadTileStore.directory(s.activity).absolutePath
         // only this worker touches the copy and its forks until they are closed
         worker.execute {
             if (session !== s || s.version != v) return@execute // a later change won
+            val base = s.base
             val result = runCatching {
+                check(base != 0L)
                 val candidate = Engine.forkCandidate(base, s.clock, directory)
                 check(candidate != 0L)
                 try {

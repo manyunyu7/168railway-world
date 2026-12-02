@@ -30,13 +30,14 @@ internal object BusDraft {
 
     /**
      * Route the draft in the background. [live] says whether this version is still the one drawn;
-     * [fork] opens a copy of the world for the worker (closed here). Results land on the map.
+     * [seed] begins a copy of the world on the UI thread ([Engine.forkSeed]); the worker finishes and
+     * closes it. Results land on the map.
      */
     /** Called on the UI thread once a road preview has landed (its points may have moved). */
     var settled: (() -> Unit)? = null
     fun route(
         activity: Activity, worker: Executor, map: NetworkView, status: TextView, title: TextView,
-        specification: String, directory: File, fork: () -> Long, live: () -> Boolean,
+        specification: String, directory: File, seed: () -> Long, live: () -> Boolean,
     ) {
         val points = map.draft.map { PointF(it.x, it.y) }
         val bends = map.bends.toList()
@@ -47,9 +48,12 @@ internal object BusDraft {
         val coords = via.flatMap { (p, _) -> listOf(p.x.toDouble(), p.y.toDouble()) }.toDoubleArray()
         map.postDelayed({
             if (!live()) return@postDelayed
-            val candidate = fork()
-            if (candidate == 0L) return@postDelayed
+            val copy = seed()
+            if (copy == 0L) return@postDelayed
             worker.execute {
+                if (!live()) { Engine.forkDrop(copy); return@execute }
+                val candidate = Engine.forkFinish(copy, directory.absolutePath)
+                if (candidate == 0L) return@execute
                 if (!live()) { Engine.close(candidate); return@execute }
                 val result = try {
                     val need = JSONObject(Engine.requiredRoads(candidate, coords))
