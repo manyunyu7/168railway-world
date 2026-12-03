@@ -117,24 +117,37 @@ public final class CityPackStore {
     }
 
     // Load just the solver input. Terrain, places and the scenario save are unnecessary here.
+    // Safe from several threads at once (the forecast's first open fetches its packs 5 at a time,
+    // NativeRidership.fetchDemand): each asset downloads once into a temporary file of its own and
+    // is renamed into place whole, so a cut download leaves the assets already in, never half of one;
+    // only the folder and the rename hold the store's lock, not the download.
     File demandAsset(String id, String name) throws IOException {
         City c=city(id);
         Asset a=c.assets.stream().filter(part -> part.local.equals(name)).findFirst()
             .orElseThrow(() -> new IOException("Data demand tidak tersedia"));
-        synchronized(LOCK) {
+        synchronized(assetLock(a.remote)) {
             File installed=new File(new File(root,id),name);
             if(validAsset(installed,a))return installed;
             File mirror=new File(new File(root,"reference"),a.remote);
             if(validAsset(mirror,a))return mirror;
             File dir=mirror.getParentFile();
-            if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("Penyimpanan tidak tersedia");
+            synchronized(LOCK) {
+                if(!dir.isDirectory()&&!dir.mkdirs()&&!dir.isDirectory())throw new IOException("Penyimpanan tidak tersedia");
+            }
             File tmp=File.createTempFile(id+"-",".part",dir);
             try {
                 download(a,tmp,(n,t)->{},0,a.size);
-                if(!tmp.renameTo(mirror))throw new IOException("Paket gagal disimpan");
+                synchronized(LOCK) {
+                    if(!tmp.renameTo(mirror))throw new IOException("Paket gagal disimpan");
+                }
                 return mirror;
             } finally { tmp.delete(); }
         }
+    }
+    /** One lock per remote asset: two asks for the same file wait for one download. */
+    private final Map<String,Object> assetLocks=new HashMap<>();
+    private Object assetLock(String remote){
+        synchronized(assetLocks){ return assetLocks.computeIfAbsent(remote, k -> new Object()); }
     }
 
     private static boolean validAsset(File f, Asset a)throws IOException {

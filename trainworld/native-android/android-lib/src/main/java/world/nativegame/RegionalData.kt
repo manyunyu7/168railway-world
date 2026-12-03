@@ -12,10 +12,20 @@ internal object RegionalData {
         Asset("studio-native-data/2026-11-18/market-893a04a231b47f82.json.gz","index.gz",3135062,"893a04a231b47f82e4245f2974d7d927cb9cbfc8a687042bbb18ce3e0ab69a7e"),
         Asset("studio-data/2026-11-18/market-drives.bin","drives.bin",14468710,"ff3d9e82034f7489840b5736c31f3ef51b7b9c4be8cddecd6ff4e871ee6751be")
     )
-    fun load(root: File): List<File> {
+    /** The index and the drives, downloaded when not yet in (each whole into place, as [fetch]). */
+    fun load(root: File): List<File> = assets.indices.map { fetch(root, it) }
+    /** The number of files [load] gives, for fetching them apart ([fetch]). */
+    val count get() = assets.size
+    /**
+     * File [index] of [load], downloaded into a temporary file of its own and renamed into place
+     * whole when it is not in yet. Safe from several threads (the forecast's first open fetches the
+     * index and the drives beside the city packs): asks for the same file wait for one download.
+     */
+    fun fetch(root: File, index: Int): File {
+        val asset = assets[index]
         val dir = File(root,"world-data/2026-11-18/regional")
-        check(dir.isDirectory || dir.mkdirs())
-        return assets.map { asset ->
+        synchronized(asset) {
+            check(dir.isDirectory || dir.mkdirs() || dir.isDirectory)
             val file = File(dir,asset.name)
             if (!matches(file,asset)) {
                 val temp = File.createTempFile(asset.name,".part",dir)
@@ -37,7 +47,7 @@ internal object RegionalData {
                     check(temp.renameTo(file)){"Penyimpanan regional gagal"}
                 } finally {conn.disconnect();temp.delete()}
             }
-            file
+            return file
         }
     }
     private fun matches(f: File, a: Asset): Boolean {

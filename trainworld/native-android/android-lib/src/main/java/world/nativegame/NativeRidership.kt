@@ -52,29 +52,87 @@ object NativeRidership {
         fun coverage(): JSONObject = JSONObject(plan(save,reference.path)).also { check(!it.has("error")) { it.optString("error") } }
         var zones = coverage()
         val missing = ids(zones,"missing")
-        for (id in missing) {
-            store.city(id)
-            boundary(reference,id)
-        }
+        for (id in missing) store.city(id)
+        fetchAll(missing.map { id -> { boundary(reference,id) } })
         if (missing.isNotEmpty()) zones = coverage()
         files.put("boundaries",reference.path)
-        val home = JSONObject(cityHeader.readText()).getString("city")
-        val solved = ids(zones,"local")
-        for (id in solved.distinct()) {
-            if (id != home) local.put(JSONArray().put(store.demandAsset(id,"header.json").path).put(store.demandAsset(id,"cells.bin").path))
-        }
-        for (id in (ids(zones,"markets") + home).distinct()) markets.put(store.demandAsset(id,"market.json").path)
+        val header = JSONObject(cityHeader.readText())
+        val home = header.getString("city")
+        val solved = ids(zones,"local").distinct()
+        val marketIds = (ids(zones,"markets") + home).distinct()
         // As the web (T-325): a zone in view that no station reaches stays out of the solve, so the
         // trip lenses read the simulation's; each is solved bare on its own (walking and driving).
-        if (includeViewed) {
-            val bare = JSONArray()
-            for (id in ids(zones,"viewed").distinct()) {
-                if (id != home && id !in solved) bare.put(JSONArray().put(store.demandAsset(id,"header.json").path).put(store.demandAsset(id,"cells.bin").path))
-            }
-            if (bare.length() > 0) files.put("bare",bare)
+        val bareIds = if (includeViewed) ids(zones,"viewed").distinct().filter { it != home && it !in solved } else emptyList()
+        val got = fetchDemand(context, store, header, home, solved, marketIds, bareIds)
+        for (id in solved) {
+            if (id != home) local.put(JSONArray().put(got.getValue(id to "header.json").path).put(got.getValue(id to "cells.bin").path))
         }
-        val global = RegionalData.load(context.filesDir)
-        return files.put("index",global[0].path).put("drives",global[1].path)
+        for (id in marketIds) markets.put(got.getValue(id to "market.json").path)
+        if (bareIds.isNotEmpty()) {
+            val bare = JSONArray()
+            for (id in bareIds) bare.put(JSONArray().put(got.getValue(id to "header.json").path).put(got.getValue(id to "cells.bin").path))
+            files.put("bare",bare)
+        }
+        return files.put("index",got.getValue(REGIONAL to "0").path).put("drives",got.getValue(REGIONAL to "1").path)
+    }
+
+    /** At most this many downloads at once: a first open of Seluruh Indonesia fetched its ~100 MB of
+     *  zone packs (67 cities, 98 markets) and the 17.6 MB regional data one file after another. */
+    private const val DOWNLOADS = 5
+    private const val REGIONAL = ""
+    private val downloads = Executors.newFixedThreadPool(DOWNLOADS) { r -> Thread(r,"world-demand-download").apply { isDaemon = true } }
+    private var outlines: ViewportZones? = null
+
+    /** Every task on [downloads] in the order given (the first DOWNLOADS start at once), their
+     *  results in that order. The first failure is thrown once the rest are cancelled; so is an
+     *  interrupt of the caller (a closed screen). */
+    private fun <T> fetchAll(tasks: List<() -> T>): List<T> {
+        val futures = tasks.map { task -> downloads.submit(java.util.concurrent.Callable { task() }) }
+        try {
+            return futures.map { f ->
+                try { f.get() } catch (e: java.util.concurrent.ExecutionException) { throw e.cause ?: e }
+            }
+        } catch (e: Throwable) {
+            futures.forEach { it.cancel(true) }
+            throw e
+        }
+    }
+
+    /**
+     * The demand files of a forecast, by (zone, file) and (REGIONAL, index): the home zone's and
+     * the regional index and drives first (the longest file starts at once), then the zones the
+     * stations reach nearest home first, their markets, and the bare zones in view last. Each file is
+     * fetched whole into place (CityPackStore.demandAsset, RegionalData.fetch), so a cut first open
+     * keeps every file it finished and the next starts from the rest.
+     */
+    private fun fetchDemand(
+        context: Context, store: CityPackStore, header: JSONObject, home: String,
+        solved: List<String>, marketIds: List<String>, bareIds: List<String>,
+    ): Map<Pair<String,String>, File> {
+        val origin = header.optJSONObject("origin")
+        val lon = origin?.optDouble("lon") ?: Double.NaN
+        val lat = origin?.optDouble("lat") ?: Double.NaN
+        val zones = runCatching { synchronized(this) { outlines ?: ViewportZones(context.applicationContext).also { outlines = it } } }.getOrNull()
+        fun distance(id: String): Double {
+            if (id == home) return -1.0
+            val c = zones?.center(id) ?: return Double.MAX_VALUE
+            if (lon.isNaN() || lat.isNaN()) return 0.0
+            val dx = (c[0]-lon)*Math.cos(Math.toRadians(lat))
+            return dx*dx + (c[1]-lat)*(c[1]-lat)
+        }
+        val wanted = mutableListOf<Pair<String,String>>()
+        fun want(id: String, name: String) { if (id to name !in wanted) wanted.add(id to name) }
+        for (id in (solved + marketIds).distinct().sortedBy(::distance)) {
+            if (id in solved && id != home) { want(id,"header.json"); want(id,"cells.bin") }
+            if (id in marketIds) want(id,"market.json")
+            // marketIds always holds home: the regional files start beside its market
+            if (id == home) repeat(RegionalData.count) { want(REGIONAL,"$it") }
+        }
+        for (id in bareIds.sortedBy(::distance)) { want(id,"header.json"); want(id,"cells.bin") }
+        val files = fetchAll(wanted.map { (id, name) ->
+            { if (id == REGIONAL) RegionalData.fetch(context.filesDir, name.toInt()) else store.demandAsset(id, name) }
+        })
+        return wanted.zip(files).toMap()
     }
 
     private val periods = listOf("06.00–10.00", "10.00–16.00", "16.00–20.00", "20.00–24.00", "00.00–06.00")
