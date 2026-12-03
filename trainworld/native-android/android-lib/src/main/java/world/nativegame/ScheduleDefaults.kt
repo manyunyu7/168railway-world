@@ -56,9 +56,10 @@ internal object ScheduleDefaults {
             }
             contentDescription = "$title: $value"
         })
-        fun run(label: String, call: (Double) -> String) {
-            transaction { clock ->
-                val r = JSONObject(call(clock))
+        fun run(label: String, call: (Long, Double) -> String) {
+            // on the world screen's worker (ANR ScheduleDefaults.makeDefault on big worlds)
+            WorldEdit.run(transaction, handle, call) { answer ->
+                val r = answer.map { JSONObject(it) }.getOrElse { JSONObject().put("error", it.localizedMessage ?: "Belum dapat diubah.") }
                 if (r.has("error")) {
                     WorldSound.knock()
                     Toast.makeText(host, r.getString("error"), Toast.LENGTH_LONG).show()
@@ -69,11 +70,11 @@ internal object ScheduleDefaults {
             }
         }
         val buttons = LinearLayout(host).apply { gravity = Gravity.CENTER_VERTICAL }
-        buttons.addView(StudioUi.choiceChip(host, "Jadikan bawaan", false) { run(LABEL) { makeDefault(handle, id, it) } }.apply {
+        buttons.addView(StudioUi.choiceChip(host, "Jadikan bawaan", false) { run(LABEL) { h, now -> makeDefault(h, id, now) } }.apply {
             isEnabled = !same
             contentDescription = "Jadikan selang line ini bawaan untuk line baru sejenis"
         }, LinearLayout.LayoutParams(-2, dp(48)))
-        buttons.addView(StudioUi.choiceChip(host, "Pakai bawaan", false) { run(LABEL) { useDefault(handle, id, it) } }.apply {
+        buttons.addView(StudioUi.choiceChip(host, "Pakai bawaan", false) { run(LABEL) { h, now -> useDefault(h, id, now) } }.apply {
             isEnabled = now != null && !same
             contentDescription = "Pakai selang bawaan untuk line ini"
         }, LinearLayout.LayoutParams(-2, dp(48)).apply { marginStart = dp(6) })

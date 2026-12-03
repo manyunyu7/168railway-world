@@ -325,9 +325,11 @@ internal object LineLook {
         fun save() {
             val sym = symbol.trim()
             if (colour == startColour && sym == startSymbol.trim() && shape == startShape) { preview(id, null); return }
-            transaction { now ->
+            val look = if (shape == modeShape) "" else shape
+            // on the world screen's worker (ANR LineLook.apply on big worlds)
+            WorldEdit.run(transaction, handle, { h, now -> apply(h, id, now, colour, sym, look) }) { answer ->
                 ServicePanel.editLabel = LABEL
-                val r = JSONObject(apply(handle, id, now, colour, sym, if (shape == modeShape) "" else shape))
+                val r = answer.map { JSONObject(it) }.getOrElse { JSONObject().put("error", it.localizedMessage ?: "Tampilan line belum dapat diubah.") }
                 if (r.has("error")) { preview(id, null); WorldSound.refused(host, r.getString("error")) }
                 else { remember(r); done() }
             }

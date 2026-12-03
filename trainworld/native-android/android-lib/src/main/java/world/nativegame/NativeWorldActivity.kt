@@ -49,6 +49,8 @@ internal object Engine {
     @JvmStatic external fun forkSeed(handle: Long, clock: Double): Long
     @JvmStatic external fun forkFinish(seed: Long, roadDir: String): Long
     @JvmStatic external fun forkDrop(seed: Long)
+    /** [forkSeed] from a save just taken with [save] at the same clock (a panel edit's undo snapshot). */
+    @JvmStatic external fun forkSeedFrom(handle: Long, bytes: ByteArray, clock: Double): Long
     @JvmStatic external fun requiredRoads(handle: Long, points: DoubleArray): String
     @JvmStatic external fun workshop(): Long
     @JvmStatic external fun build(handle: Long, points: DoubleArray, name: String, clock: Double, mode: Int, bends: DoubleArray): String
@@ -184,9 +186,33 @@ class NativeWorldActivity : Activity() {
         val pendingWrites = ConcurrentHashMap<String, CountDownLatch>()
     }
 
+    private val editRunner: (WorldEdit.Job<Any?>) -> Unit = ::editPanelOff
+    private val editPeeker: (WorldEdit.Job<Any?>) -> Unit = ::peekOff
+
+    /** [WorldEdit.peek]'s runner: the question on a copy of the world on [editWorker], the answer on the UI thread. */
+    private fun peekOff(job: WorldEdit.Job<Any?>) {
+        if (closed || handle == 0L) { job.ui(Result.failure(IllegalStateException("Dunia belum siap."))); return }
+        val time = clock
+        val seed = Engine.forkSeed(handle, time)
+        if (seed == 0L) { job.ui(runCatching { job.native(handle, time) }); return }
+        val directory = RoadTileStore.directory(this).absolutePath
+        editWorker.execute {
+            val candidate = Engine.forkFinish(seed, directory)
+            val result = runCatching {
+                check(candidate != 0L) { "Dunia belum dapat disalin." }
+                job.native(candidate, time)
+            }
+            Engine.close(candidate)
+            runOnUiThread { if (!closed) job.ui(result) }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LineList.forget()
+        WorldEdit.runner = editRunner
+        WorldEdit.peeker = editPeeker
+        WorldEdit.busy = false
         if (intent.hasExtra("archiveSlot") && archiveSlot == null) {
             Toast.makeText(this, "Dunia ini tidak tersedia untuk akun aktif.", Toast.LENGTH_LONG).show()
             finish()
@@ -752,7 +778,7 @@ class NativeWorldActivity : Activity() {
     /** A line's stops edited from its panel (LineStops.kt): the map's stops and the balance follow. */
     private fun lineStopsChanged() {
         if (ServicePanel.editLabel != LineStops.LABEL && ServicePanel.editLabel != LineLook.LABEL && ServicePanel.editLabel != LineCopy.LABEL) return
-        map.load(JSONObject(Engine.geometry(handle)), refit = false, keepTrainLoads = true)
+        map.load(WorldEdit.geometryOf(handle), refit = false, keepTrainLoads = true)
         showBalance(NativeFinance.balance(handle, clock))
     }
 
@@ -1096,7 +1122,7 @@ class NativeWorldActivity : Activity() {
     private fun openTrack(edge: Int, extra: ((android.app.Dialog) -> View)? = null) {
         TrackInspector.show(this, handle, edge, ::editPanel, { label ->
             recordPanelChange(label)
-            map.load(JSONObject(Engine.geometry(handle)), refit = false, keepTrainLoads = true)
+            map.load(WorldEdit.geometryOf(handle), refit = false, keepTrainLoads = true)
             showBalance(NativeFinance.balance(handle,clock))
             updateControls()
         }, { id -> withCommittedWorld(pause = false) { openServiceDetails(id) } }, { e -> stopClock(); confirmTrackRemoval(e) }, extra, currentLens() == Lens.SIGNAL)
@@ -1125,15 +1151,19 @@ class NativeWorldActivity : Activity() {
     }
 
     private fun confirmTrackRemoval(edge: Int) {
-        val preview = JSONObject(DemolitionPanel.remove(handle,2,edge,clock,false))
-        if (preview.has("error")) {
-            WorldSound.refused(this, preview.getString("error"))
-            return
+        val time = clock
+        WorldEdit.peek(handle, { h -> JSONObject(DemolitionPanel.remove(h,2,edge,time,false)) }) { answer ->
+            val preview = answer.getOrElse { JSONObject().put("error", it.localizedMessage ?: "Dampaknya belum dapat dihitung.") }
+            if (closed || isFinishing) return@peek
+            if (preview.has("error")) {
+                WorldSound.refused(this, preview.getString("error"))
+                return@peek
+            }
+            StudioDialogBuilder(this).setTitle("Bongkar ruas rel?")
+                .setView(DemolitionPanel.impact(this,2,preview))
+                .setNegativeButton("Batal",null)
+                .setPositiveButton("Bongkar") { _,_ -> commitDemolition(2,edge,"Ruas rel") }.show()
         }
-        StudioDialogBuilder(this).setTitle("Bongkar ruas rel?")
-            .setView(DemolitionPanel.impact(this,2,preview))
-            .setNegativeButton("Batal",null)
-            .setPositiveButton("Bongkar") { _,_ -> commitDemolition(2,edge,"Ruas rel") }.show()
     }
 
     private fun demolition() {
@@ -1144,13 +1174,17 @@ class NativeWorldActivity : Activity() {
     /** Web LineInspector "Hapus line": the line's panel asks with the demolition preview, then removes it. */
     internal fun removeLine(id: Int, name: String) {
         withCommittedWorld {
-            val preview = runCatching { JSONObject(DemolitionPanel.remove(handle, 0, id, clock, false)) }.getOrNull()
-            if (preview == null || preview.has("error")) { Toast.makeText(this, preview?.optString("error") ?: "Line tidak bisa dihapus.", Toast.LENGTH_LONG).show(); return@withCommittedWorld }
-            StudioDialogBuilder(this).setTitle("Hapus $name?")
-                .setView(DemolitionPanel.impact(this, 0, preview))
-                .setMessage("Line dan jadwalnya dihapus. Rel dan stasiun tetap ada. Bisa diurungkan.")
-                .setPositiveButton("Hapus line") { _, _ -> stopClock(); commitDemolition(0, id, name) }
-                .setNegativeButton("Batal", null).show()
+            val time = clock
+            WorldEdit.peek(handle, { h -> JSONObject(DemolitionPanel.remove(h, 0, id, time, false)) }) { answer ->
+                val preview = answer.getOrNull()
+                if (closed || isFinishing) return@peek
+                if (preview == null || preview.has("error")) { Toast.makeText(this, preview?.optString("error") ?: "Line tidak bisa dihapus.", Toast.LENGTH_LONG).show(); return@peek }
+                StudioDialogBuilder(this).setTitle("Hapus $name?")
+                    .setView(DemolitionPanel.impact(this, 0, preview))
+                    .setMessage("Line dan jadwalnya dihapus. Rel dan stasiun tetap ada. Bisa diurungkan.")
+                    .setPositiveButton("Hapus line") { _, _ -> stopClock(); commitDemolition(0, id, name) }
+                    .setNegativeButton("Batal", null).show()
+            }
         }
     }
 
@@ -1162,27 +1196,55 @@ class NativeWorldActivity : Activity() {
     }
 
     private fun commitDemolition(kind: Int, id: Int, label: String) {
-        val before = Engine.save(handle, clock)
+        if (WorldEdit.busy) { Toast.makeText(this, WorldEdit.WAIT, Toast.LENGTH_SHORT).show(); return }
+        val time = clock
+        val before = Engine.save(handle, time)
         if (!history.canKeep(before) || local.baseFile.lastModified() != saveRevision) {
             Toast.makeText(this, "Cadangan untuk urungkan belum siap. Buka kembali dunia ini.", Toast.LENGTH_LONG).show()
             return
         }
-        val result = JSONObject(DemolitionPanel.remove(handle, kind, id, clock, true))
-        if (result.has("error")) {
-            WorldSound.refused(this, result.getString("error"))
-            return
+        val seed = Engine.forkSeedFrom(handle, before, time)
+        if (seed == 0L) { Toast.makeText(this, "Dunia belum dapat disalin.", Toast.LENGTH_LONG).show(); return }
+        // the removal, the map after it and its save on a copy of the world off the UI thread (ANR
+        // DemolitionPanel.remove / Engine.geometry on big worlds); the copy is then swapped in
+        WorldEdit.busy = true
+        val live = handle
+        val surfaceAt = surfaceVersion
+        val directory = RoadTileStore.directory(this).absolutePath
+        status.text = WORKING
+        editWorker.execute {
+            val candidate = Engine.forkFinish(seed, directory)
+            val outcome = runCatching {
+                check(candidate != 0L) { "Dunia belum dapat disalin." }
+                val result = JSONObject(DemolitionPanel.remove(candidate, kind, id, time, true))
+                if (result.has("error")) Triple(result, null, null)
+                else Triple(result, JSONObject(Engine.geometry(candidate)), Engine.save(candidate, time))
+            }
+            runOnUiThread {
+                WorldEdit.busy = false
+                if (status.text == WORKING) { lastStatus = -1; status.text = "" }
+                val (result, geometry, saved) = outcome.getOrElse { Triple(JSONObject().put("error", it.localizedMessage ?: "Belum dapat dibongkar."), null, null) }
+                if (closed || handle != live || handle == 0L || geometry == null) {
+                    Engine.close(candidate)
+                    if (!closed && result.has("error")) WorldSound.refused(this, result.getString("error"))
+                    return@runOnUiThread
+                }
+                if (surfaceVersion != surfaceAt) CitySurface.copy(handle, candidate)
+                Engine.swapWorlds(handle, candidate) // the candidate now holds the world before
+                Engine.close(candidate)
+                history.record("Bongkar $label", before)
+                worldChanged = true
+                map.load(geometry, refit = false)
+                val routes = geometry.getJSONArray("routes")
+                lastService = routes.optJSONObject(routes.length() - 1)?.optString("name").orEmpty()
+                updateSummary()
+                lastStatus = -1
+                refresh()
+                updateControls()
+                // the save made with the removal (writeSave's own would save the world again here)
+                if (!drawing && reference == null) { if (saved != null && saved.isNotEmpty()) persistBytes(saved) else writeSave() }
+            }
         }
-        history.record("Bongkar $label", before)
-        worldChanged = true
-        val geometry = JSONObject(Engine.geometry(handle))
-        map.load(geometry, refit = false)
-        val routes = geometry.getJSONArray("routes")
-        lastService = routes.optJSONObject(routes.length() - 1)?.optString("name").orEmpty()
-        updateSummary()
-        lastStatus = -1
-        refresh()
-        updateControls()
-        writeSave()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1227,7 +1289,7 @@ class NativeWorldActivity : Activity() {
         StationInspector.map = map
         StationInspector.show(this,handle,node,clock, ::editPanel, {
             recordPanelChange("Fasilitas stasiun")
-            map.load(JSONObject(Engine.geometry(handle)), refit = false, keepTrainLoads = true)
+            map.load(WorldEdit.geometryOf(handle), refit = false, keepTrainLoads = true)
             showBalance(NativeFinance.balance(handle,clock))
             updateControls()
         })
@@ -1235,7 +1297,7 @@ class NativeWorldActivity : Activity() {
 
     private fun openJunction(node: Int) = JunctionInspector.show(this, handle, node, clock, ::editPanel) {
         recordPanelChange("Flyover")
-        map.load(JSONObject(Engine.geometry(handle)), refit = false, keepTrainLoads = true)
+        map.load(WorldEdit.geometryOf(handle), refit = false, keepTrainLoads = true)
         showBalance(NativeFinance.balance(handle, clock)); troubleKey = ""; updateControls()
     }
 
@@ -2034,6 +2096,17 @@ class NativeWorldActivity : Activity() {
     private var beforePanelEdit: ByteArray? = null
 
     private fun editPanel(apply: (Double) -> Unit) {
+        // an edit worked out on the worker replaces the world when it lands: one made meanwhile would be lost
+        if (WorldEdit.busy) { Toast.makeText(this, "Tunggu perubahan sebelumnya selesai dihitung.", Toast.LENGTH_SHORT).show(); return }
+        editPanelThen { now, finish -> try { apply(now) } finally { finish() } }
+    }
+
+    /**
+     * A panel edit in two halves: [body] gets the game time and must call `finish` once (at once for
+     * a direct edit, or when an edit worked out on a worker has landed, [editPanelOff]); `finish`
+     * saves and hands the clock back.
+     */
+    private fun editPanelThen(body: (Double, () -> Unit) -> Unit) {
         // Playing: the runtime goes on as a ghost while the edit's riders warm (RuntimeHandover.kt).
         val live = foreground && !drawing && referenceState == ReferenceState.PLAYING && (reference != null || handover.ghost != null)
         val resume = live || reference != null || playWhenWarm
@@ -2045,13 +2118,80 @@ class NativeWorldActivity : Activity() {
             }
             cancelWarm()
             beforePanelEdit = Engine.save(handle, clock)
-            try {
-                apply(clock)
-                if (worldChanged) writeSave()
-            } finally {
-                beforePanelEdit = null
-                handover.edited(NativeFinance.balance(handle, clock))
-                if (resume && foreground && !drawing) startReference()
+            var finished = false
+            body(clock) {
+                if (!finished) {
+                    finished = true
+                    try {
+                        if (worldChanged && !closed) writeSave()
+                    } finally {
+                        beforePanelEdit = null
+                        if (!closed && handle != 0L) {
+                            handover.edited(NativeFinance.balance(handle, clock))
+                            if (resume && foreground && !drawing) startReference()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private val editWorker = Executors.newSingleThreadExecutor()
+
+    /**
+     * [WorldEdit]'s runner: the edit's engine calls on a copy of the world on [editWorker] (seconds on
+     * Seluruh Indonesia, ANR when they ran on the UI thread), the copy then swapped into the live world
+     * (`Engine.swapWorlds`, so every panel's handle stays valid), then the panel's answer on the UI thread.
+     */
+    private fun editPanelOff(job: WorldEdit.Job<Any?>) {
+        if (WorldEdit.busy || closed || handle == 0L) { job.ui(Result.failure(IllegalStateException(WorldEdit.WAIT))); return }
+        // busy only once the edit runs: a checkpoint still out can drop it (withCommittedWorld)
+        editPanelThen { now, finish ->
+            if (WorldEdit.busy) { try { job.ui(Result.failure(IllegalStateException(WorldEdit.WAIT))) } finally { finish() }; return@editPanelThen }
+            WorldEdit.busy = true
+            val snapshot = beforePanelEdit
+            val seed = if (snapshot != null && snapshot.isNotEmpty()) Engine.forkSeedFrom(handle, snapshot, now) else Engine.forkSeed(handle, now)
+            if (seed == 0L) {
+                // no copy (an unsaveable world): the edit as it always ran
+                WorldEdit.busy = false
+                try { job.ui(runCatching { job.native(handle, now) }) } finally { finish() }
+                return@editPanelThen
+            }
+            val live = handle
+            val surfaceAt = surfaceVersion
+            val directory = RoadTileStore.directory(this).absolutePath
+            val previousStatus = status.text
+            status.text = WORKING
+            editWorker.execute {
+                val candidate = Engine.forkFinish(seed, directory)
+                val result = runCatching {
+                    check(candidate != 0L) { "Dunia belum dapat disalin." }
+                    job.native(candidate, now)
+                }
+                // the map after the edit, read here rather than on the UI thread (19 MB on Seluruh Indonesia)
+                val geometry = if (result.isSuccess) runCatching { JSONObject(Engine.geometry(candidate)) }.getOrNull() else null
+                runOnUiThread {
+                    WorldEdit.busy = false
+                    if (status.text == WORKING) status.text = previousStatus
+                    if (closed || handle != live || handle == 0L) {
+                        Engine.close(candidate)
+                        finish()
+                        return@runOnUiThread
+                    }
+                    if (result.isSuccess) {
+                        if (surfaceVersion != surfaceAt) CitySurface.copy(handle, candidate)
+                        Engine.swapWorlds(handle, candidate) // the candidate now holds the world before
+                    }
+                    Engine.close(candidate)
+                    WorldEdit.geometry = geometry
+                    try { job.ui(result) } finally {
+                        WorldEdit.geometry = null
+                        finish()
+                        // a sheet closed while the edit was out asked the clock back then (startReference waited)
+                        if (resumeOnPanelClose && hasWindowFocus() && foreground && !checkpointInFlight && reference == null &&
+                            !playWhenWarm && !drawing && !restoringEdit) { resumeOnPanelClose = false; startReference() }
+                    }
+                }
             }
         }
     }
@@ -2077,7 +2217,7 @@ class NativeWorldActivity : Activity() {
     }
 
     private fun restoreEdit(backwards: Boolean, target: WorldEditHistory.Entry, restored:(()->Unit)?=null) {
-        if (restoringEdit || history.next(backwards) !== target) return
+        if (restoringEdit || WorldEdit.busy || history.next(backwards) !== target) return
         stopClock()
         val current = Engine.save(handle, clock)
         if (!history.canKeep(current)) {
@@ -2170,7 +2310,8 @@ class NativeWorldActivity : Activity() {
     }
 
     private fun startReference() {
-        if (reference != null || handle == 0L || drawing) return
+        // not from the world an edit still out is about to replace (its checkpoint would undo the edit)
+        if (reference != null || handle == 0L || drawing || WorldEdit.busy) return
         // The passenger preview already builds the demand the clock needs; finish it rather than start over.
         if (trainPreview != null && parked == null) {
             playWhenWarm = true
@@ -2593,6 +2734,7 @@ class NativeWorldActivity : Activity() {
     }
 
     private fun leaveWorld() {
+        if (WorldEdit.busy) { Toast.makeText(this, "Tunggu perubahan selesai dihitung, lalu keluar.", Toast.LENGTH_SHORT).show(); return }
         if(removingTrack || selectingInfrastructure) {
             selectingInfrastructure=false; removingTrack=false
             map.contentDescription="Peta jaringan kereta"
@@ -2868,6 +3010,7 @@ class NativeWorldActivity : Activity() {
 
     private fun prewarm() {
         if (warming != null || reference != null || closed || !foreground || drawing || handle == 0L || restoringEdit || running) return
+        if (WorldEdit.busy) { scheduleWarm(1500); return }
         if (!map.requiresStudioClock || map.routeCount == 0) return
         if (trainPreview != null) { scheduleWarm(1500); return }
         if (worldChanged && !writeSave()) return
@@ -3019,6 +3162,10 @@ class NativeWorldActivity : Activity() {
     }
     override fun onDestroy() {
         closed = true
+        if (WorldEdit.runner === editRunner) { WorldEdit.runner = null; WorldEdit.busy = false }
+        if (WorldEdit.peeker === editPeeker) WorldEdit.peeker = null
+        // an edit still out lands on a closed screen and is dropped (its copy closed on the UI thread)
+        editWorker.shutdown()
         viewWorker.shutdown()
         draftVersion++
         draftWorker.shutdown()
@@ -3040,6 +3187,7 @@ class NativeWorldActivity : Activity() {
 }
 
 private const val STATIC_MARGIN = .2f
+private const val WORKING = "Menghitung perubahan…"
 /** One painter of base-map pictures for every map (only one map is open at a time). */
 private val GROUND_WORKER = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "world-ground").apply { isDaemon = true } }
 

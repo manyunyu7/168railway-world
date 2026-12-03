@@ -44,16 +44,20 @@ internal object DemolitionPanel {
                 StudioDialogBuilder(activity).setTitle(kinds[kind])
                     .setItems(labels.toTypedArray()) { _, i ->
                         val id = choices[i].getInt("id")
-                        val preview = JSONObject(remove(handle, kind, id, clock, false))
-                        if (preview.has("error")) {
-                            WorldSound.refused(activity, preview.getString("error"))
-                        } else {
-                            val confirm = StudioDialogBuilder(activity).setTitle("Bongkar ${labels[i]}?")
-                                .setView(impact(activity,kind,preview))
-                                .setNegativeButton("Batal", null)
-                                .setPositiveButton("Bongkar") { _, _ -> commit(kind, id, labels[i]) }
-                                .show()
-                            danger(confirm.getButton(android.content.DialogInterface.BUTTON_POSITIVE))
+                        // the preview on a copy of the world off the UI thread (ANR DemolitionPanel.remove on big worlds)
+                        WorldEdit.peek(handle, { h -> JSONObject(remove(h, kind, id, clock, false)) }) { answer ->
+                            val preview = answer.getOrElse { JSONObject().put("error", it.localizedMessage ?: "Dampaknya belum dapat dihitung.") }
+                            if (activity.isFinishing || activity.isDestroyed) return@peek
+                            if (preview.has("error")) {
+                                WorldSound.refused(activity, preview.getString("error"))
+                            } else {
+                                val confirm = StudioDialogBuilder(activity).setTitle("Bongkar ${labels[i]}?")
+                                    .setView(impact(activity,kind,preview))
+                                    .setNegativeButton("Batal", null)
+                                    .setPositiveButton("Bongkar") { _, _ -> commit(kind, id, labels[i]) }
+                                    .show()
+                                danger(confirm.getButton(android.content.DialogInterface.BUTTON_POSITIVE))
+                            }
                         }
                     }.setNegativeButton("Batal", null).show()
     }

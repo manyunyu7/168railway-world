@@ -47,8 +47,9 @@ internal object LineStops {
     private const val TRIES = 20
     private const val RETRY_MS = 2000L
 
-    /** One stop-edit to run inside the panel's transaction: the engine's answer at game time `now`. */
-    fun interface Edit { fun run(now: Double): JSONObject }
+    /** One stop-edit to run inside the panel's transaction: the engine's answer for world `handle` at game time `now`
+     *  (a copy of the world on a worker, [WorldEdit]). */
+    fun interface Edit { fun run(handle: Long, now: Double): JSONObject }
 
     fun strip(host: Activity, handle: Long, id: Int, route: ServiceStops, color: Int, editable: Boolean,
               onRiders: ((JSONObject?) -> Unit)?,
@@ -78,7 +79,7 @@ internal object LineStops {
         val turnAt = loopInfo?.optJSONArray("turn")?.let { t -> (0 until t.length()).map { t.optInt(it) }.toSet() } ?: emptySet()
         val unturnAt = loopInfo?.takeIf { !it.isNull("unturn") }?.optInt("unturn", -1) ?: -1
         fun loopEdit(action: String, node: Int, said: String) =
-            apply({ _ -> said }) { now -> JSONObject(loop(handle, id, action, node, now)) }
+            apply({ _ -> said }) { h, now -> JSONObject(loop(h, id, action, node, now)) }
 
         // the line through the rows, a stop's dot (bigger at the ends), or a passed station's small grey one
         fun rail(index: Int, between: Boolean): View = object : View(host) {
@@ -155,7 +156,7 @@ internal object LineStops {
             if (editable && skippable?.optBoolean(index) == true) {
                 val name = route.names[index]
                 addView(action("Lewati", "Lewati $name: line tidak lagi berhenti di sini") {
-                    apply({ r -> "Line tidak lagi berhenti di ${r.optString("name", name)}." }) { now -> JSONObject(skip(handle, id, index, now)) }
+                    apply({ r -> "Line tidak lagi berhenti di ${r.optString("name", name)}." }) { h, now -> JSONObject(skip(h, id, index, now)) }
                 }, LinearLayout.LayoutParams(-2, -2))
             }
         }
@@ -187,7 +188,7 @@ internal object LineStops {
                         apply({ r ->
                             val added = r.optJSONArray("names")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: names
                             "Line kini berhenti di ${added.joinToString(", ")}."
-                        }) { now -> JSONObject(stopGap(handle, id, gap, now)) }
+                        }) { h, now -> JSONObject(stopGap(h, id, gap, now)) }
                     }.apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START }, LinearLayout.LayoutParams(0, -2, 1f))
                     bar.addView(action("Batal", "Batal menambah perhentian") { pending = -1; renderGaps() }, LinearLayout.LayoutParams(-2, -2))
                     box.addView(line(bar))

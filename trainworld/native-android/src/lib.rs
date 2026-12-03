@@ -741,6 +741,20 @@ pub extern "system" fn Java_world_nativegame_Engine_forkSeed(_: JNIEnv, _: JClas
         .and_then(|w| w.fork_seed(clock))
         .map_or(0, |seed| Box::into_raw(Box::new(seed)) as jlong)
 }
+/// `forkSeed` from a save just taken of this world with `Engine.save(handle, clock)` (a panel edit's
+/// undo snapshot): the same seed without saving the world a second time on the UI thread.
+#[no_mangle]
+pub extern "system" fn Java_world_nativegame_Engine_forkSeedFrom(
+    env: JNIEnv, _: JClass, handle: jlong, bytes: jni::objects::JByteArray, clock: jdouble,
+) -> jlong {
+    let Some(w) = (unsafe { (handle as *const World).as_ref() }) else { return 0 };
+    let Ok(save) = env.convert_byte_array(&bytes) else { return 0 };
+    if save.is_empty() {
+        return 0;
+    }
+    let seed = ForkSeed { save, clock: w.native_clock(clock), surface: w.api.city_surface() };
+    Box::into_raw(Box::new(seed)) as jlong
+}
 /// Finish a `forkSeed` into a candidate world (consumes the seed): the costly half, for a worker.
 #[no_mangle]
 pub extern "system" fn Java_world_nativegame_Engine_forkFinish(mut env: JNIEnv, _: JClass, seed: jlong, dir: JString) -> jlong {
@@ -1068,5 +1082,19 @@ mod fork_seed_tests {
         assert_eq!(whole.save(t), split.save(t));
         assert_eq!(whole.header["clock"], split.header["clock"]);
         assert!(split.operating.is_none());
+    }
+
+    /// A panel edit's seed from its undo snapshot (`Engine.save`, which books the clock on the live
+    /// world first) makes the same world as a fork taken after that save.
+    #[test]
+    fn a_seed_from_the_undo_snapshot_matches_a_fork_after_it() {
+        let mut w = World::workshop();
+        let t = 111600.;
+        w.build_service([0., 0.], [3500., 600.], "Hudson", t).unwrap();
+        let later = t + 3600.;
+        let snapshot = w.native_save(later).unwrap();
+        let direct = w.edit_candidate(later).unwrap();
+        let from = ForkSeed { save: snapshot, clock: w.native_clock(later), surface: w.api.city_surface() }.finish().unwrap();
+        assert_eq!(direct.save(later), from.save(later));
     }
 }

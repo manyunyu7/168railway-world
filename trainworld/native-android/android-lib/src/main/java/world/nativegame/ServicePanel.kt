@@ -377,8 +377,9 @@ internal object ServicePanel {
                 // Vertical strip in the line colour with each stop's riders; stops passed and skipped (LineStops.kt).
                 val strip = LineStops.strip(host, handle, id, route, color, editable, chart?.fill) { success, edit ->
                     dialog.dismiss()
-                    transaction { now ->
-                        if (LineStops.toast(host, edit.run(now), success)) {
+                    WorldEdit.run(transaction, handle, { h, now -> edit.run(h, now) }) { answer ->
+                        val r = answer.getOrElse { JSONObject().put("error", it.localizedMessage ?: "Perubahan belum dapat dihitung.") }
+                        if (LineStops.toast(host, r, success)) {
                             editLabel = LineStops.LABEL
                             changed(service.getString("name"))
                         }
@@ -424,8 +425,8 @@ internal object ServicePanel {
             // web LineTopSpeed + LineProfile: the top speed, the speed limit and the line along its length
             LineProfileView.section(host, handle, id, color, if (editable) { kmh ->
                 dialog.dismiss()
-                transaction { now ->
-                    val error = LineProfileView.setLimit(handle, id, kmh, now)
+                WorldEdit.run(transaction, handle, { h, now -> LineProfileView.setLimit(h, id, kmh, now) }) { answer ->
+                    val error = answer.getOrElse { it.localizedMessage ?: "Batas laju belum dapat diubah." }
                     if (error != null) android.widget.Toast.makeText(host, error, android.widget.Toast.LENGTH_LONG).show()
                     else { editLabel = "Batas laju line"; changed(service.getString("name")) }
                     details(host, handle, id, clock, editable, transaction, changed)
@@ -450,7 +451,13 @@ internal object ServicePanel {
     private fun edit(host: Activity, handle: Long, id: Int, clock: Double, service: JSONObject, transaction: PanelEdit, changed: (String) -> Unit) {
         ScheduleEditor(host, service,
             showTimetable = { StudioTimetable.show(host, handle, id, clock, service, null) },
-            applySchedule = { values, reply -> transaction { now -> editLabel = "Jadwal line"; reply(JSONObject(update(handle, id, now, values.toString()))) } },
+            applySchedule = { values, reply ->
+                // the timetable worked out on the world screen's worker (ANR ServicePanel.update on big worlds)
+                WorldEdit.run(transaction, handle, { h, now -> update(h, id, now, values.toString()) }) { answer ->
+                    editLabel = "Jadwal line"
+                    reply(answer.map { JSONObject(it) }.getOrElse { JSONObject().put("error", it.localizedMessage ?: "Jadwal belum dapat dihitung.") })
+                }
+            },
             onApplied = { updated ->
                 changed(updated.getString("name"))
                 details(host, handle, id, clock, true, transaction, changed)

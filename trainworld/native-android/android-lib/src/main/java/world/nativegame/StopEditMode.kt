@@ -129,7 +129,13 @@ internal object StopEditMode {
         val h = handle()
         s.seen = h
         if (h == 0L) return false
-        val r = runCatching { JSONObject(state(h, s.id)) }.getOrNull() ?: return false
+        return read(s, runCatching { JSONObject(state(h, s.id)) }.getOrNull())
+    }
+
+    /** [read] from the tiers already asked of the engine (after an edit, on the worker that made it). */
+    private fun read(s: Session, state: JSONObject?): Boolean {
+        s.seen = handle()
+        val r = state ?: return false
         val stops = r.optJSONArray("stops") ?: return false
         s.stops = List(stops.length()) { stops.getInt(it) }
         s.closed = r.optBoolean("closed")
@@ -410,12 +416,16 @@ internal object StopEditMode {
 
     /** One step through the world screen's transaction (one undo entry), the map and the markers after it. */
     private fun edit(s: Session, m: Mark, run: (Long, Double) -> JSONObject) {
-        if (busy(s)) return
+        if (busy(s) || WorldEdit.busy) return
         s.busySince = SystemClock.uptimeMillis()
-        s.transaction { now ->
+        // the edit and the tiers after it on the world screen's worker (ANR StopEditMode.toggle/state on big worlds)
+        WorldEdit.run(s.transaction, handle(), { h, now ->
+            val r = run(h, now)
+            r to (if (r.has("error")) null else runCatching { JSONObject(state(h, s.id)) }.getOrNull())
+        }) { answer ->
             s.busySince = 0L
-            if (session !== s) return@transaction
-            val r = runCatching { run(handle(), now) }.getOrElse { JSONObject().put("error", "Perhentian itu tidak bisa diubah. Coba lagi.") }
+            if (session !== s) return@run
+            val r = answer.map { it.first }.getOrElse { JSONObject().put("error", "Perhentian itu tidak bisa diubah. Coba lagi.") }
             if (r.has("error")) {
                 // web `say(describeIssues(...), true)`
                 WorldSound.refused(s.activity, r.optString("error"))
@@ -433,7 +443,8 @@ internal object StopEditMode {
                 }
                 say(s, "$what · ${r.optInt("stops")} perhentian$cost")
             }
-            if (!read(s)) { done(s); return@transaction }
+            val after = answer.getOrNull()?.second
+            if (!(if (after != null) read(s, after) else read(s))) { done(s); return@run }
             renderBar(s)
             s.map.invalidate()
         }
