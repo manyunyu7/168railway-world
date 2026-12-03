@@ -75,7 +75,7 @@ class JakartaMapController(context: Context, private val onState: (Map<String,An
                 val saved=try {slot.readFully()}catch(e:FileNotFoundException){if(requireSave)throw e else null}
                 loaded=if(saved!=null)Engine.open(saved) else CitySurface.empty("jak",pack.header.readText())
                 check(loaded!=0L){"Format simpanan Jakarta tidak dikenali."}
-                val geo=JSONObject(Engine.geometry(loaded))
+                val geo=WorldGeometry.read(loaded)
                 val terrain=CitySurface.load(loaded,pack)
                 val incoming=loaded
                 ui.post {
@@ -182,7 +182,7 @@ class JakartaMapController(context: Context, private val onState: (Map<String,An
                                 r.onSuccess {
                                     Engine.close(handle);handle=candidate
                                     clock=max(clock,it.getDouble("departure"))
-                                    clearDraft();viewMap.load(JSONObject(Engine.geometry(handle)),false);refresh()
+                                    clearDraft();viewMap.load(WorldGeometry.read(handle),false);refresh()
                                     message="Line " + it.getString("name") + " siap dijalankan."
                                 }.onFailure { Engine.close(candidate);message=it.localizedMessage ?: "Line belum dapat dibangun." }
                                 publish();done(snapshot())
@@ -193,7 +193,7 @@ class JakartaMapController(context: Context, private val onState: (Map<String,An
                     val r=JSONObject(Engine.build(handle,coords,service,clock,mode,bends))
                     check(!r.has("error")){r.optString("error")}
                     clock=max(clock,r.getDouble("departure"))
-                    clearDraft();viewMap.load(JSONObject(Engine.geometry(handle)),false);refresh()
+                    clearDraft();viewMap.load(WorldGeometry.read(handle),false);refresh()
                     message="Line " + r.getString("name") + " siap dijalankan."
                 }
                 "play"->{check(viewMap.routeCount>0){"Bangun line terlebih dahulu."};if(!running){running=true;lastTick=SystemClock.elapsedRealtime();ui.post(tick)};message="Kereta berjalan."}

@@ -46,11 +46,10 @@ internal class LineBands {
         val list = data.optJSONArray("routes") ?: return
         for (i in 0 until list.length()) {
             val r = list.getJSONObject(i)
-            val points = r.getJSONArray("points")
-            val at = r.optJSONArray("at")
-            val xy = FloatArray(points.length()) { points.getDouble(it).toFloat() }
+            val xy = WorldGeometry.points(r)
+            val at = WorldGeometry.ints(r, "at")
             routes.add(Route(r.getInt("id"), r.getInt("color") or android.graphics.Color.BLACK, xy,
-                if (at != null && at.length() * 2 == xy.size) IntArray(at.length()) { at.getInt(it) } else IntArray(0)))
+                if (at != null && at.size * 2 == xy.size) at else IntArray(0)))
         }
     }
 

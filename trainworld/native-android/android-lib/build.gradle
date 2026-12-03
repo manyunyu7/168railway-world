@@ -23,4 +23,7 @@ android {
 
 dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.12'
+    // android.jar's org.json is stubs on the host; WorldGeometryTest decodes with the real one
+    testImplementation 'org.json:json:20180813'
 }

@@ -49,12 +49,12 @@ internal class ViewportZones(context: Context) {
         val needed = mutableSetOf<String>()
         val tracks = geometry.getJSONArray("tracks")
         for (j in 0 until tracks.length()) {
-            val points = tracks.getJSONObject(j).getJSONArray("points")
+            val points = WorldGeometry.points(tracks.getJSONObject(j))
             var w = Float.POSITIVE_INFINITY; var s = Float.POSITIVE_INFINITY
             var e = Float.NEGATIVE_INFINITY; var n = Float.NEGATIVE_INFINITY
-            for (i in 0 until points.length() step 2) {
-                val x = points.getDouble(i).toFloat()
-                val y = points.getDouble(i+1).toFloat()
+            for (i in 0 until points.size - 1 step 2) {
+                val x = points[i]
+                val y = points[i+1]
                 w = min(w,x); e = max(e,x); s = min(s,y); n = max(n,y)
             }
             for ((id,b) in boxes) if (b[0] <= e && b[2] >= w && b[1] <= n && b[3] >= s) needed.add(id)

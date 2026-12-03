@@ -251,8 +251,8 @@ internal object StudioNetworkDiagram {
             val rows=data.getJSONArray("routes")
             for(i in 0 until rows.length()){
                 val obj=rows.getJSONObject(i)
-                val points=obj.getJSONArray("points")
-                val xy=FloatArray(points.length()){ points.getDouble(it).toFloat()*(if(it%2==0)1 else -1) }
+                val points=WorldGeometry.points(obj)
+                val xy=FloatArray(points.size){ points[it]*(if(it%2==0)1 else -1) }
                 if(xy.size<2)continue
                 val path=Path()
                 val id=obj.getInt("id")

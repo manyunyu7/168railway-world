@@ -120,7 +120,7 @@ internal object StationDesign {
         // after any try still queued with it (the copy is the worker's)
         worker.execute { val base = s.base; s.base = 0L; if (base != 0L) Engine.close(base) }
         (s.panel.parent as? ViewGroup)?.removeView(s.panel)
-        if (restore && s.previewed) s.map.load(JSONObject(Engine.geometry(s.handle)), refit = false, keepTrainLoads = true)
+        if (restore && s.previewed) s.map.load(WorldGeometry.read(s.handle), refit = false, keepTrainLoads = true)
         s.map.invalidate()
     }
 
@@ -258,7 +258,7 @@ internal object StationDesign {
 
     private fun preview(s: Session, v: Int) {
         if (ops(s).length() == 0) {
-            if (s.previewed) s.map.load(JSONObject(Engine.geometry(s.handle)), refit = false, keepTrainLoads = true)
+            if (s.previewed) s.map.load(WorldGeometry.read(s.handle), refit = false, keepTrainLoads = true)
             s.previewed = false
             s.shown = s.start; s.charge = 0.0; s.error = null; s.busy = false
             render(s)
@@ -277,7 +277,7 @@ internal object StationDesign {
                 try {
                     val r = JSONObject(apply(candidate, s.forkNode, s.clock, command))
                     if (r.has("error")) Triple(r, null, null)
-                    else Triple(r, JSONObject(state(candidate, r.getInt("node"), s.at.toString())), JSONObject(Engine.geometry(candidate)))
+                    else Triple(r, JSONObject(state(candidate, r.getInt("node"), s.at.toString())), WorldGeometry.read(candidate))
                 } finally { Engine.close(candidate) }
             }
             s.map.post {
@@ -312,7 +312,7 @@ internal object StationDesign {
             }
             // the world's map back, changed or not
             if (r.optBoolean("changed")) { WorldSound.cueBuilt(r); s.changed() }
-            else if (s.previewed) s.map.load(JSONObject(Engine.geometry(s.handle)), refit = false, keepTrainLoads = true)
+            else if (s.previewed) s.map.load(WorldGeometry.read(s.handle), refit = false, keepTrainLoads = true)
             s.reopen(now)
         }
     }

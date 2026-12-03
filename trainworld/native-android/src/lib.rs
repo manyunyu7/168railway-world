@@ -49,6 +49,7 @@ mod extras;
 mod signalling;
 #[cfg(test)]
 mod load_bench;
+mod geometry_bin;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use jni::{
     objects::{JByteArray, JClass, JString},
@@ -480,28 +481,38 @@ impl World {
         out.write_all(&self.api.save()).ok()?;
         out.finish().ok()
     }
+    /// The map's geometry as one JSON value (tests, and the JSON entry older callers may still use).
     fn geometry(&self) -> Value {
+        self.geometry_parts().into_json()
+    }
+    /// The map's geometry: its rows as JSON without the long coordinate lists, which ride apart
+    /// (`geometry_bin`: `Engine.geometryBin` sends them packed instead of as ~19 MB of JSON text).
+    fn geometry_parts(&self) -> geometry_bin::Parts {
         let lines = self.api.lines_info();
         let mut routes = Vec::new();
+        let mut route_paths = Vec::new();
         for row in lines.chunks_exact(22).filter(|r| r[2] == 1.) {
             let id = row[0] as u32;
             let path = self.api.run_polyline(id, 0, line_bands::ROUTE_STEP_M);
             let points: Vec<i32> = path.iter().map(|v| v.round() as i32).collect();
             let at = line_bands::route_entries(&self.api, id, row[9]);
-            routes.push(json!({"id":id,"color":row[1] as u32,"points":points,"name":self.api.line_name(id),"at":if at.len() * 2 == points.len() { at } else { vec![] }}));
+            routes.push(json!({"id":id,"color":row[1] as u32,"name":self.api.line_name(id)}));
+            let at = if at.len() * 2 == points.len() { at } else { vec![] };
+            route_paths.push(geometry_bin::Route { points, at });
         }
         // Infrastructure belongs to the map even before a passenger service uses it.
         let crossovers = rail_detail::crossovers(&self.api);
+        let mut track_paths = Vec::new();
         let tracks: Vec<_> = self.api.edges_info().chunks_exact(10)
              .map(|row| {
                 let id = row[0] as u32;
                 let points: Vec<i32> = self.api.edge_polyline(id, 0.0).into_iter()
                     .map(|coordinate| coordinate.round() as i32).collect();
-                let mut t = json!({"id":id, "kind": self.api.edge_kind(id),
+                let t = json!({"id":id, "kind": self.api.edge_kind(id),
                        "level": row[8] as i32, "built":row[4] == 1.0, "topLevel": row[9] as i32, "length":row[5], "speed":row[7], "tracks": row[3] as u8,
                        "crossover": crossovers.contains(&id)});
-                if let Some(h) = rail_detail::heights(&self.api, id, row[8] as i32, row[9] as i32, &points) { t["heights"] = json!(h); }
-                t["points"] = json!(points);
+                let heights = rail_detail::heights(&self.api, id, row[8] as i32, row[9] as i32, &points);
+                track_paths.push(geometry_bin::Track { points, heights });
                 t
             }).collect();
         let nodes=self.api.nodes_info();
@@ -551,7 +562,8 @@ impl World {
             .from_lonlat(b[2].as_f64().unwrap(), b[3].as_f64().unwrap());
         let origin = self.api.frame_origin();
         let home = self.api.from_lonlat(origin[0], origin[1]);
-        json!({"opened":self.header["opened"],"viewed":self.header["androidViewed"],"mercatorPerFrame":if self.api.frame_kind() == 2 { 1. } else {1. / origin[1].to_radians().cos().max(0.01)},"cash":self.api.cash(),"requiresStudioClock":self.requires_studio_clock(),"homePoint":home,"waterBox":[sw[0],sw[1],ne[0],ne[1]],"looseEnds":loose_ends,"lastTrackEnd":self.header["androidTrackEnd"],"plannedStations":planned_stations,"routes":routes,"looks":line_look::looks(self),"bands":line_bands::bands(&self.api, &lines).to_json(),"tracks":tracks,"stations":stops,"passages":passages::drawn(&self.api),"clock":self.header["clock"],"city":self.header["city"]})
+        let head = json!({"opened":self.header["opened"],"viewed":self.header["androidViewed"],"mercatorPerFrame":if self.api.frame_kind() == 2 { 1. } else {1. / origin[1].to_radians().cos().max(0.01)},"cash":self.api.cash(),"requiresStudioClock":self.requires_studio_clock(),"homePoint":home,"waterBox":[sw[0],sw[1],ne[0],ne[1]],"looseEnds":loose_ends,"lastTrackEnd":self.header["androidTrackEnd"],"plannedStations":planned_stations,"routes":routes,"looks":line_look::looks(self),"bands":line_bands::bands(&self.api, &lines).to_json(),"tracks":tracks,"stations":stops,"passages":passages::drawn(&self.api),"clock":self.header["clock"],"city":self.header["city"]});
+        geometry_bin::Parts { head, routes: route_paths, tracks: track_paths }
     }
     fn load_trip_hour(&mut self, time: f64) -> f64 {
         let hour = (time / 3600.).floor() as i64;
@@ -605,6 +617,18 @@ pub extern "system" fn Java_world_nativegame_Engine_geometry(
     let world = unsafe { &*(handle as *const World) };
     env.new_string(world.geometry().to_string())
         .map_or(std::ptr::null_mut(), |v| v.into_raw())
+}
+/// The map's geometry packed (`geometry_bin`; `WorldGeometry.kt` reads it): what `geometry` sends,
+/// without ~19 MB of JSON text on Seluruh Indonesia.
+#[no_mangle]
+pub extern "system" fn Java_world_nativegame_Engine_geometryBin(
+    env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) -> jbyteArray {
+    let world = unsafe { &*(handle as *const World) };
+    env.byte_array_from_slice(&world.geometry_parts().encode())
+        .map_or(std::ptr::null_mut(), |a| a.into_raw())
 }
 fn guide_network_progress(world: &World, operating: bool) -> u64 {
     let lines = world.api.lines_info();
