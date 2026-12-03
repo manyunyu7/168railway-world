@@ -7,6 +7,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.Toast
 import android.view.Gravity
+import android.view.ViewGroup
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.text.TextUtils
@@ -196,6 +197,7 @@ class NativeWorldActivity : Activity() {
         val seed = Engine.forkSeed(handle, time)
         if (seed == 0L) { job.ui(runCatching { job.native(handle, time) }); return }
         val directory = RoadTileStore.directory(this).absolutePath
+        working(true)
         editWorker.execute {
             val candidate = Engine.forkFinish(seed, directory)
             val result = runCatching {
@@ -203,7 +205,7 @@ class NativeWorldActivity : Activity() {
                 job.native(candidate, time)
             }
             Engine.close(candidate)
-            runOnUiThread { if (!closed) job.ui(result) }
+            runOnUiThread { working(false); if (!closed) job.ui(result) }
         }
     }
 
@@ -1212,6 +1214,7 @@ class NativeWorldActivity : Activity() {
         val surfaceAt = surfaceVersion
         val directory = RoadTileStore.directory(this).absolutePath
         status.text = WORKING
+        working(true)
         editWorker.execute {
             val candidate = Engine.forkFinish(seed, directory)
             val outcome = runCatching {
@@ -1222,6 +1225,7 @@ class NativeWorldActivity : Activity() {
             }
             runOnUiThread {
                 WorldEdit.busy = false
+                working(false)
                 if (status.text == WORKING) { lastStatus = -1; status.text = "" }
                 val (result, geometry, saved) = outcome.getOrElse { Triple(JSONObject().put("error", it.localizedMessage ?: "Belum dapat dibongkar."), null, null) }
                 if (closed || handle != live || handle == 0L || geometry == null) {
@@ -2139,6 +2143,43 @@ class NativeWorldActivity : Activity() {
     private val editWorker = Executors.newSingleThreadExecutor()
 
     /**
+     * "Menghitung perubahan…" over the map while an edit or a preview is worked out on [editWorker]
+     * (seconds on Seluruh Indonesia; the status line is hidden on the map, so a tap seemed to do nothing).
+     * Shown only past 400 ms, so quick edits on small worlds do not flash it.
+     */
+    private var workingCount = 0
+    private var workingPill: View? = null
+    private val showWorking = Runnable {
+        if (workingCount <= 0 || closed || workingPill != null) return@Runnable
+        val content = findViewById<ViewGroup>(android.R.id.content) ?: return@Runnable
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = StudioUi.glass(this@NativeWorldActivity, 22, 0xf2202a3a.toInt())
+            setPadding(StudioUi.dp(context, 16), StudioUi.dp(context, 10), StudioUi.dp(context, 18), StudioUi.dp(context, 10))
+            addView(android.widget.ProgressBar(context).apply { isIndeterminate = true },
+                LinearLayout.LayoutParams(StudioUi.dp(context, 20), StudioUi.dp(context, 20)))
+            addView(TextView(context).apply {
+                text = WORKING; setTextColor(0xffffffff.toInt()); textSize = 14f
+                setPadding(StudioUi.dp(context, 10), 0, 0, 0)
+            })
+            contentDescription = WORKING
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
+        content.addView(pill, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = StudioUi.dp(this@NativeWorldActivity, 132)
+        })
+        pill.announceForAccessibility(WORKING)
+        workingPill = pill
+    }
+    private fun working(on: Boolean) {
+        workingCount = (workingCount + if (on) 1 else -1).coerceAtLeast(0)
+        val content = findViewById<ViewGroup>(android.R.id.content) ?: return
+        if (workingCount > 0) { if (workingPill == null) { content.removeCallbacks(showWorking); content.postDelayed(showWorking, 400) } }
+        else { content.removeCallbacks(showWorking); workingPill?.let { (it.parent as? ViewGroup)?.removeView(it) }; workingPill = null }
+    }
+
+    /**
      * [WorldEdit]'s runner: the edit's engine calls on a copy of the world on [editWorker] (seconds on
      * Seluruh Indonesia, ANR when they ran on the UI thread), the copy then swapped into the live world
      * (`Engine.swapWorlds`, so every panel's handle stays valid), then the panel's answer on the UI thread.
@@ -2162,6 +2203,7 @@ class NativeWorldActivity : Activity() {
             val directory = RoadTileStore.directory(this).absolutePath
             val previousStatus = status.text
             status.text = WORKING
+            working(true)
             editWorker.execute {
                 val candidate = Engine.forkFinish(seed, directory)
                 val result = runCatching {
@@ -2172,6 +2214,7 @@ class NativeWorldActivity : Activity() {
                 val geometry = if (result.isSuccess) runCatching { JSONObject(Engine.geometry(candidate)) }.getOrNull() else null
                 runOnUiThread {
                     WorldEdit.busy = false
+                    working(false)
                     if (status.text == WORKING) status.text = previousStatus
                     if (closed || handle != live || handle == 0L) {
                         Engine.close(candidate)
