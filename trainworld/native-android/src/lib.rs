@@ -47,6 +47,7 @@ mod rail_detail;
 mod achievements;
 mod extras;
 mod signalling;
+mod edit_copy;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use jni::{
     objects::{JByteArray, JClass, JString},
@@ -62,6 +63,7 @@ mod native_line;
 mod line_look;
 mod line_copy;
 
+#[derive(Clone)]
 struct World {
     api: TrackApi,
     header: Value,
@@ -417,8 +419,14 @@ impl World {
         self.header["fleet"] = json!(self.api.fleet());
     }
 
+    /// A copy to edit, swapped in when the edit is accepted: a clone (`edit_copy.rs`), with the live
+    /// world's ids (the ids panels hold); a reopened save closed up the ids of removed lines.
     fn edit_candidate(&self, clock: f64) -> Option<Self> {
-        self.fork_seed(clock)?.finish()
+        #[cfg(test)]
+        if edit_copy::REOPEN.with(|r| r.get()) {
+            return self.fork_seed(clock)?.finish();
+        }
+        Some(self.edit_copy(clock))
     }
 
     /// The live world's half of [`Self::edit_candidate`]: its save and city surface, taken on the
@@ -740,20 +748,6 @@ pub extern "system" fn Java_world_nativegame_Engine_forkSeed(_: JNIEnv, _: JClas
     unsafe { (handle as *const World).as_ref() }
         .and_then(|w| w.fork_seed(clock))
         .map_or(0, |seed| Box::into_raw(Box::new(seed)) as jlong)
-}
-/// `forkSeed` from a save just taken of this world with `Engine.save(handle, clock)` (a panel edit's
-/// undo snapshot): the same seed without saving the world a second time on the UI thread.
-#[no_mangle]
-pub extern "system" fn Java_world_nativegame_Engine_forkSeedFrom(
-    env: JNIEnv, _: JClass, handle: jlong, bytes: jni::objects::JByteArray, clock: jdouble,
-) -> jlong {
-    let Some(w) = (unsafe { (handle as *const World).as_ref() }) else { return 0 };
-    let Ok(save) = env.convert_byte_array(&bytes) else { return 0 };
-    if save.is_empty() {
-        return 0;
-    }
-    let seed = ForkSeed { save, clock: w.native_clock(clock), surface: w.api.city_surface() };
-    Box::into_raw(Box::new(seed)) as jlong
 }
 /// Finish a `forkSeed` into a candidate world (consumes the seed): the costly half, for a worker.
 #[no_mangle]

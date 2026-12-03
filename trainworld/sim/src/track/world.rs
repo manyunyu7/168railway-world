@@ -138,6 +138,7 @@ pub struct EditResult {
     pub charge: f64,
 }
 
+#[derive(Clone)]
 pub struct TrackWorld {
     pub net: Network,
     pub svc: Service,

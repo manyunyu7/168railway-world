@@ -57,36 +57,31 @@ fn remove(w: &mut World, kind: i32, id: u32, clock: f64, commit: bool) -> Result
         return Err("Objek sudah tidak tersedia.".into());
     }
     let live_lines: Vec<_> = (0..net.line_count() as u32).filter(|&line| net.line_ok(line)).collect();
-    let dense_id = if kind == SERVICE {
-        live_lines.partition_point(|&line| line < id) as u32
-    } else if kind == TRACK {
-        (0..id).filter(|&edge| net.edge_ok(edge)).count() as u32
-    } else {
-        (0..id).filter(|&node| net.node_ok(node)).count() as u32
-    };
-    let mut next = w.edit_candidate(clock).ok_or("Salinan dunia gagal dibuka.")?;
+    // A clone keeps the live world's ids (a reopened save's would be closed up).
+    let mut next = w.edit_copy(clock);
     next.api.set_now(clock);
     let initial_cash = next.api.cash();
     let status = if kind == SERVICE {
-        next.api.remove_line(dense_id)
+        next.api.remove_line(id)
     } else if kind == TRACK {
-        next.api.delete_pieces(&[dense_id], &[])
+        next.api.delete_pieces(&[id], &[])
     } else {
-        next.api.remove_station(dense_id)
+        next.api.remove_station(id)
     };
     if status != 0 {
         return Err(format!("Studio menolak pembongkaran. {}", crate::issue_text::describe(&next.api.issue_kinds())));
     }
 
     let mut affected = Vec::new();
-    for (dense, &line) in live_lines.iter().enumerate() {
+    for &line in &live_lines {
         let remaining = &next.api.world().net;
-        if !remaining.line_ok(dense as u32) {
+        let l = line as usize;
+        if !remaining.line_ok(line) {
             affected.push(json!({"name":w.api.line_name(line),"effect":"removed"}));
-        } else if kind == TRACK && remaining.line_broken[dense] && !net.line_broken[line as usize] {
+        } else if kind == TRACK && remaining.line_broken[l] && !net.line_broken[l] {
             affected.push(json!({"name":w.api.line_name(line),"effect":"broken"}));
         } else if kind == STATION && net.line_stops(line).contains(&id) {
-            let effect = if remaining.line_broken[dense] { "broken" } else { "rerouted" };
+            let effect = if remaining.line_broken[l] { "broken" } else { "rerouted" };
             affected.push(json!({"name":w.api.line_name(line),"effect":effect}));
         }
     }

@@ -187,8 +187,9 @@ mod tests {
         let t = 111600.;
         w.build_service([0., 0.], [3500., 600.], "Hudson", t).unwrap();
         w.set_line_look(0, 0x1f6fd1, "H", "diamond", t).unwrap();
-        // a deleted line's leftovers under the id the copy will take
-        let id = w.api.new_line_id();
+        // a deleted line's leftovers under the id the copy will take (asked of a copy: asking
+        // allocates the id, and the edit's copy is a clone of this world)
+        let id = w.clone().api.new_line_id();
         w.header["fares"]["lines"] = json!({id.to_string(): 2.0});
         w.header["hidden"] = json!([id.to_string()]);
         let r = w.copy_line(0, t).unwrap();

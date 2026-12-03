@@ -10,13 +10,14 @@ use trainworld_sim::track::{
     wasm::TrackApi,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Group {
     shift: f64,
     rates: [f64; 6],
     tail: [[f64; 5]; 2],
 }
 
+#[derive(Clone)]
 pub(super) struct Costs {
     pub(super) lag: f64,
     groups: Vec<Group>,
