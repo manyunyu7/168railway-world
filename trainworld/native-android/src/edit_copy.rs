@@ -197,3 +197,81 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod settle_threads_tests {
+    use super::*;
+    use std::time::Instant;
+    use trainworld_sim::track::service::set_profile_threads;
+
+    /// The service form as the panel sends it.
+    fn form(name: &str, counts: [u32; 3], weekend: u32, cars: u32, dwell: u32, turn: u32) -> Value {
+        json!({"name":name,"mode":"count","peak":counts[0],"day":counts[1],"night":counts[2],"weekend":weekend,"cars":cars,"dwell":dwell,"turn":turn})
+    }
+
+    /// A schedule edit on `w` with the settle's profiles on `threads` threads; the world after it.
+    fn scheduled(w: &World, id: u32, t: f64, f: &Value, threads: usize) -> (World, Result<Value, String>, f64) {
+        set_profile_threads(threads);
+        let mut w = w.clone();
+        let at = Instant::now();
+        let r = w.schedule(id, t, f);
+        let ms = at.elapsed().as_secs_f64() * 1e3;
+        set_profile_threads(8);
+        (w, r, ms)
+    }
+
+    fn same(a: &(World, Result<Value, String>, f64), b: &(World, Result<Value, String>, f64), t: f64, what: &str) {
+        assert_eq!(a.1, b.1, "{what}: answer");
+        assert_eq!(a.0.header, b.0.header, "{what}: header");
+        assert!(a.0.save(t) == b.0.save(t), "{what}: save");
+        assert!(a.0.geometry() == b.0.geometry(), "{what}: map");
+    }
+
+    /// On the New York fixture (dozens of lines on shared track: settles with profiles on threads),
+    /// schedule edits leave the same world on one thread as on eight.
+    #[test]
+    fn a_settle_on_threads_is_the_settle_on_one() {
+        let w = World::open(include_bytes!("../../T-007-real-nyc.save")).unwrap();
+        let t = w.native_clock(w.header["clock"].as_f64().unwrap());
+        for id in [0, 5] {
+            let v = w.inspect_service(id, t).unwrap();
+            let name = v["name"].as_str().unwrap().to_owned();
+            for f in [form(&name, [9, 5, 2], 80, 6, 40, 200), form(&name, [2, 1, 1], 100, 0, 30, 120)] {
+                let one = scheduled(&w, id, t, &f, 1);
+                let many = scheduled(&w, id, t, &f, 8);
+                same(&one, &many, t, &format!("line {id}"));
+            }
+        }
+    }
+
+    /// cargo test --release --lib schedule_cost_on_seluruh_indonesia -- --ignored --nocapture
+    /// A schedule edit on the shortest and the longest line: the settle on one thread (before) and
+    /// on threads (after), the same world either way.
+    #[test]
+    #[ignore = "timing on the Seluruh Indonesia scenario (release build)"]
+    fn schedule_cost_on_seluruh_indonesia() {
+        let bytes = include_bytes!("../android-lib/src/main/assets/world-native/scenarios/indo.save");
+        let w = World::open(bytes).unwrap();
+        let t = w.native_clock(w.header["clock"].as_f64().unwrap());
+        let net = &w.api.world().net;
+        let lines: Vec<u32> = (0..net.line_count() as u32).filter(|&l| !w.api.is_bus(l)).collect();
+        let longest = *lines.iter().max_by_key(|&&l| w.api.line_stops(l).len()).unwrap();
+        let shortest = *lines.iter().min_by_key(|&&l| w.api.line_stops(l).len()).unwrap();
+        for (label, id) in [("shortest", shortest), ("longest", longest)] {
+            let v = w.inspect_service(id, t).unwrap();
+            let name = v["name"].as_str().unwrap().to_owned();
+            let n = |k: &str| v[k].as_f64().unwrap() as u32;
+            let c = |i: usize| v["count"][i].as_f64().unwrap() as u32;
+            for (what, f) in [
+                ("peak +1", form(&name, [c(0) + 1, c(1), c(2)], n("weekend"), n("cars"), n("dwell"), n("turn"))),
+                ("every field", form(&name, [6, 3, 1], 60, 4, 30, 120)),
+            ] {
+                let one = scheduled(&w, id, t, &f, 1);
+                let many = scheduled(&w, id, t, &f, 8);
+                println!("{label} line ({} stops), {what}: 1 thread {:6.0} ms, 8 threads {:6.0} ms", w.api.line_stops(id).len(), one.2, many.2);
+                same(&one, &many, t, &format!("{label} {what}"));
+            }
+        }
+    }
+}
+
