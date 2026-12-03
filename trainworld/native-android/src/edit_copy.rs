@@ -216,7 +216,7 @@ mod settle_threads_tests {
         let at = Instant::now();
         let r = w.schedule(id, t, f);
         let ms = at.elapsed().as_secs_f64() * 1e3;
-        set_profile_threads(8);
+        set_profile_threads(0);
         (w, r, ms)
     }
 
