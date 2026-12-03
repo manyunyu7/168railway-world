@@ -879,8 +879,12 @@ fn profiles_of(lines: &[LineSvc], jobs: &[(usize, usize, usize, ProfileIn)]) -> 
     let one = |&(l, r, lev, at): &(usize, usize, usize, ProfileIn)| profile_for(&lines[l].runs[r], at, lev);
     #[cfg(not(target_arch = "wasm32"))]
     let workers = if jobs.len() >= PROFILE_THREADS_FROM {
-        let most = PROFILE_THREADS.load(std::sync::atomic::Ordering::Relaxed);
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(most))
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        match PROFILE_THREADS.load(std::sync::atomic::Ordering::Relaxed) {
+            // a core left for the UI and the map's drawing (a phone's)
+            0 => cores.saturating_sub(1).clamp(1, 8),
+            most => cores.min(most),
+        }
     } else {
         1
     };
@@ -915,13 +919,13 @@ fn profiles_of(lines: &[LineSvc], jobs: &[(usize, usize, usize, ProfileIn)]) -> 
 #[cfg(not(target_arch = "wasm32"))]
 const PROFILE_THREADS_FROM: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
-static PROFILE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(8);
+static PROFILE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// T-3600: the most threads a settle works profiles out on (1: one at a time, as the web does);
-/// 8 unless set. The results are the same whatever the number.
+/// 0, the default: one fewer than the cores, 1 to 8. The results are the same whatever the number.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn set_profile_threads(n: usize) {
-    PROFILE_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    PROFILE_THREADS.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Service {
