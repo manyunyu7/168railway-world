@@ -635,6 +635,7 @@ class NativeWorldActivity : Activity() {
                 val geometry: JSONObject
                 val zones = ViewportZones(this)
                 val layers = mutableMapOf<String,CitySurface.Layer>()
+                var deferred = emptyList<String>()
                 val knownCities = linkedSetOf(homeCity)
                 var expandedSave: ByteArray? = null
                 try {
@@ -646,10 +647,14 @@ class NativeWorldActivity : Activity() {
                     val viewed = (0 until (viewedRows?.length() ?: 0)).map { viewedRows!!.getString(it) }.toSet()
                     val ids = (knownCities - viewed) + zones.constructionZones(loaded,geometry,viewed) + city.id
                     val catalog = cityStore.cities().map { it.id }.toSet()
-                    for (id in ids.filter { it in catalog }) {
-                        val localPack = if (id == city.id) pack ?: continue else cityStore.load(id)
-                        layers[id] = CitySurface.load(loaded, localPack, overview = id != city.id)
-                    }
+                    // Only the city opened on goes in before the first frame. The others (every
+                    // explored city under track: a whole country of them for Seluruh Indonesia, each
+                    // a pack to read or download, its terrain raster and its water re-derived) follow
+                    // on the view worker once the map is up (loadDeferredSurfaces), as the web opens
+                    // zones as they are viewed or reached (T-149). Their water changes no saved
+                    // figure (save, lines, upkeep), only what new track there would cost meanwhile.
+                    if (pack != null && city.id in catalog) layers[city.id] = CitySurface.load(loaded, pack)
+                    deferred = ids.filter { it in catalog && it != city.id }
                     if (intent.hasExtra("viewCity") && pack != null && CitySurface.visit(loaded,homeCity,city.id)) {
                         expandedSave = Engine.save(loaded,geometry.getDouble("clock"))
                     }
@@ -700,6 +705,7 @@ class NativeWorldActivity : Activity() {
                         lastService = routes.getJSONObject(routes.length()-1).getString("name")
                     }
                     refresh()
+                    loadDeferredSurfaces(deferred)
                     if (restored) info.announceForAccessibility("Simpanan dibuka")
                     if (savedInstanceState != null) {
                         map.restoreView(savedInstanceState)
@@ -2691,10 +2697,64 @@ class NativeWorldActivity : Activity() {
     }
     private var adopting = false
 
-    private fun surfaceLoaded(id: String, candidate: Long) {
+    /**
+     * The terrain and water of the cities the open left out ([ids]: the explored ones under track
+     * and those opened elsewhere), read on the view worker into one fork, nearest the camera first
+     * and each drawn as it comes, then adopted at once as a panned-to city is ([adoptSurface]: one
+     * re-derive for them all, off the UI thread). The city in view, if among them, comes in detail.
+     * Waits for a city loading meanwhile; a city the camera loaded first is not read again.
+     */
+    private fun loadDeferredSurfaces(ids: List<String>) {
+        if (ids.isEmpty() || closed || isFinishing || handle == 0L) return
+        if (loadingSurface) { map.postDelayed({ loadDeferredSurfaces(ids) }, 500); return }
+        val camera = FloatArray(4).also { map.faceCamera(it) }
+        val at = CitySurface.lonLat(handle, camera[0], camera[1])
+        val zones = map.zones
+        val pending = ids.filter { it !in surfaces }.sortedBy { id ->
+            val c = zones?.center(id) ?: return@sortedBy Double.MAX_VALUE
+            (c[0]-at[0])*(c[0]-at[0]) + (c[1]-at[1])*(c[1]-at[1])
+        }
+        if (pending.isEmpty()) return
+        val candidate = CitySurface.fork(handle)
+        if (candidate == 0L) return
+        val inView = wantedZone
+        loadingSurface = true
+        viewWorker.execute {
+            val loaded = mutableListOf<String>()
+            for (id in pending) {
+                if (closed) break
+                val detail = id == inView
+                runCatching { CitySurface.load(candidate, cityStore.load(id), overview = !detail) }
+                    .onSuccess { layer ->
+                        loaded.add(id)
+                        runOnUiThread {
+                            if (closed || isFinishing) return@runOnUiThread
+                            if (detail || id !in surfaces) surfaces[id] = layer
+                            if (detail) detailedSurfaces.add(id)
+                            map.cityLayers = surfaces.values.toList()
+                            if (detail && wantedZone == id) map.cityLayer = layer
+                            map.invalidate()
+                        }
+                    }
+                    .onFailure { android.util.Log.w("WorldViewport","Kota $id belum terbuka: $it") }
+            }
+            runOnUiThread {
+                if (closed || isFinishing || handle == 0L || loaded.isEmpty()) {
+                    // nothing to adopt (or no world): the fork goes as a failed city load's does
+                    surfaceLoaded(null, candidate)
+                    return@runOnUiThread
+                }
+                android.util.Log.i("WorldViewport","Kota menyusul: ${loaded.size} paket (${surfaces.size} terbuka)")
+                // already opened or explored: adopted without recording a visit
+                adoptSurface(loaded.first(), candidate, visit = false)
+            }
+        }
+    }
+
+    private fun surfaceLoaded(id: String?, candidate: Long) {
         Engine.close(candidate)
         loadingSurface = false
-        if (!closed && !isFinishing && (id != wantedZone || id in detailedSurfaces)) loadViewedZone()
+        if (!closed && !isFinishing && (id != wantedZone || (id != null && id in detailedSurfaces))) loadViewedZone()
     }
 
     /**
@@ -2703,8 +2763,9 @@ class NativeWorldActivity : Activity() {
      * the UI thread every city panned into froze the map until "isn't responding". The world is
      * opened again from its own bytes on the worker, given every surface there ([candidate] holds
      * them all) and swapped in, unless it changed meanwhile (then copied here, as before).
+     * [visit]: record city [id] as explored (a pan); not for the surfaces the open deferred.
      */
-    private fun adoptSurface(id: String, candidate: Long) {
+    private fun adoptSurface(id: String, candidate: Long, visit: Boolean = true) {
         val bytes = Engine.save(handle, clock)
         val source = handle
         executor.execute {
@@ -2720,7 +2781,7 @@ class NativeWorldActivity : Activity() {
                     else CitySurface.copy(candidate, handle)
                     surfaceVersion++
                     val before = if (parked != null || warming != null) Engine.save(handle,clock) else null
-                    if (!CitySurface.visitViewport(handle,homeCity,id)) return@runOnUiThread
+                    if (!visit || !CitySurface.visitViewport(handle,homeCity,id)) return@runOnUiThread
                     visitedThisSession.add(id)
                     openedCities = openedCities + id
                     worldChanged = true
