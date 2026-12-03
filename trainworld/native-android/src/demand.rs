@@ -560,20 +560,48 @@ fn solve(
     packs: &[LocalPack],
     periods: &[usize],
     market_input: Option<MarketInput>,
-    mut account: Option<&mut super::passenger_account::Forecast>,
+    account: Option<&mut super::passenger_account::Forecast>,
     geo: Option<&crate::demand_zones::Geography>,
     // the zone whose trip rows to write, and whether with each filter purpose's (`trip_cells`)
     cells: Option<TripRows>,
 ) -> Result<Vec<Value>, String> {
     prof::mark("before solve");
-    let world = World::open(save).ok_or("Simpanan tidak dapat dibaca")?;
+    let mut world = World::open(save).ok_or("Simpanan tidak dapat dibaca")?;
+    install_streets(&mut world, packs)?;
+    prof::mark("solve: open save + install streets");
+    solve_on(&mut world, packs, periods, market_input, account, geo, cells)
+}
+/// Every pack's street speeds into `world` (its buses timed on them), as the solve needs them.
+fn install_streets(world: &mut World, packs: &[LocalPack]) -> Result<(), String> {
+    let headers = packs
+        .iter()
+        .map(|p| serde_json::from_str::<Value>(&p.header))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    super::city_surface::install_all_streets(
+        &mut world.api,
+        headers.iter().zip(packs).map(|(h, p)| (h, &p.cells[..])),
+    );
+    Ok(())
+}
+/// `solve` on `world`, the save as opened with every pack's streets in (`install_streets`): the
+/// clock's open hands its own editor world rather than opening and timing the save a second time.
+#[allow(clippy::too_many_arguments)]
+fn solve_on(
+    world: &mut World,
+    packs: &[LocalPack],
+    periods: &[usize],
+    market_input: Option<MarketInput>,
+    mut account: Option<&mut super::passenger_account::Forecast>,
+    geo: Option<&crate::demand_zones::Geography>,
+    cells: Option<TripRows>,
+) -> Result<Vec<Value>, String> {
     let first = packs.first().ok_or("Paket kota tidak tersedia")?;
     let fares = super::fares::Fares::read(&world.header["fares"], &first.country);
-    let mut api = world.api;
+    let api = &mut world.api;
     let mut frames = Vec::new();
     for pack in packs {
         let city: Value = serde_json::from_str(&pack.header).map_err(|e| e.to_string())?;
-        super::city_surface::install_streets(&mut api, &city, &pack.cells);
         let origin = &city["origin"];
         frames.push((
             city["city"].as_str().unwrap_or("").to_owned(),
@@ -584,7 +612,6 @@ fn solve(
             ),
         ));
     }
-    prof::mark("solve: open save + install streets");
     let nodes = api.nodes_info();
     let mut coords: HashMap<u32, (f64, f64)> = nodes
         .chunks_exact(10)
@@ -1182,13 +1209,15 @@ impl Inputs {
     pub(super) fn geography(&self) -> &crate::demand_zones::Geography {
         &self.geo
     }
+    /// The forecast of `world`, which is the save opened as it was saved (`World::open`): the solve
+    /// runs on it, its streets installed, rather than on a second opening of the save.
     pub(super) fn forecast(
         &self,
-        save: &[u8],
+        _save: &[u8],
         world: &mut World,
     ) -> Result<std::sync::Arc<crate::passenger_account::Forecast>, String> {
         Ok(self
-            .solved(save, world, false)?
+            .solved(world, false)?
             .and_then(|(f, _)| f)
             .unwrap_or_default())
     }
@@ -1200,7 +1229,7 @@ impl Inputs {
         let packed = (|| {
             let mut world = World::open(save).ok_or("Simpanan tidak dapat dibaca")?;
             let (_, pending) = self
-                .solved(save, &mut world, true)?
+                .solved(&mut world, true)?
                 .ok_or("Data perjalanan belum tersedia")?;
             if !pending.ready() {
                 lens_stage(2);
@@ -1239,13 +1268,12 @@ impl Inputs {
         lens_stage(0);
         packed
     }
-    /// The five periods' solve for `world` (streets installed here), from the cache when the track,
+    /// The five periods' solve for `world` (streets installed here, and the solve run on it), from the cache when the track,
     /// fares and files match. With no running service there is nothing to forecast: None unless
     /// `cells` asks for the trip rows anyway (everyone walks or drives).
     #[allow(clippy::type_complexity)]
     fn solved(
         &self,
-        save: &[u8],
         world: &mut World,
         cells: bool,
     ) -> Result<
@@ -1255,10 +1283,7 @@ impl Inputs {
         )>,
         String,
     > {
-        for pack in &self.packs {
-            let header: Value = serde_json::from_str(&pack.header).map_err(|e| e.to_string())?;
-            super::city_surface::install_streets(&mut world.api, &header, &pack.cells);
-        }
+        install_streets(world, &self.packs)?;
         prof::mark("solved: install streets (editor world)");
         open_stage(0.05);
         let running = world.api.world().svc.lines.iter().any(|s| s.running);
@@ -1266,7 +1291,7 @@ impl Inputs {
             return Ok(None);
         }
         let track = world.api.save();
-        let fares = &world.header["fares"];
+        let fares = world.header["fares"].clone();
         let mut cache = match FORECAST.try_lock() {
             Ok(cache) => cache,
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1284,7 +1309,7 @@ impl Inputs {
         cache.retain(|c| !(cells && c.cells.failed()));
         let extras = crate::extras::demand_key(&world.header);
         if let Some(i) = cache.iter().position(|c| {
-            c.track == track && c.extras == extras && c.fares == *fares && c.files == self.files
+            c.track == track && c.extras == extras && c.fares == fares && c.files == self.files
         }) {
             let saved = cache.remove(i);
             let found = (saved.forecast.clone(), saved.cells.clone());
@@ -1311,8 +1336,8 @@ impl Inputs {
             zones.as_slice(),
         ));
         let solving = Raised::new(&CACHE_SOLVING, true);
-        solve(
-            save,
+        solve_on(
+            world,
             &self.packs,
             &[0, 1, 2, 3, 4],
             market,
@@ -1327,7 +1352,7 @@ impl Inputs {
             CachedForecast {
                 track,
                 extras,
-                fares: fares.clone(),
+                fares,
                 files: self.files.clone(),
                 forecast: forecast.clone(),
                 cells: rows.clone(),
@@ -1629,7 +1654,7 @@ mod tests {
         clock.account_and_forecast(&save, &mut world).unwrap();
         let rows = |inputs: &Inputs| {
             let mut world = World::open(&save).unwrap();
-            inputs.solved(&save, &mut world, true).unwrap().unwrap().1
+            inputs.solved(&mut world, true).unwrap().unwrap().1
         };
         let solved = rows(&clock);
         assert!(std::sync::Arc::ptr_eq(&solved, &rows(&lens)), "the lens solved again");
@@ -2080,13 +2105,7 @@ mod tests {
             if let Ok(reference) = std::env::var("WORLD_REFERENCE_CHECKPOINT") {
                 let reference = World::open(&std::fs::read(reference).unwrap()).unwrap();
                 let mut world = World::open(&save).unwrap();
-                for p in &packs {
-                    super::super::city_surface::install_streets(
-                        &mut world.api,
-                        &serde_json::from_str(&p.header).unwrap(),
-                        &p.cells,
-                    );
-                }
+                super::install_streets(&mut world, &packs).unwrap();
                 let costs =
                     crate::operating::Costs::with_prices(&mut world.api, &forecast.run_prices());
                 if let Ok(out) = std::env::var("WORLD_NETWORK_LAYERS") {

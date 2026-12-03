@@ -93,3 +93,28 @@ fn open_network_stages() {
         }
     }
 }
+
+/// Fingerprint of the clock's open forecast (for comparing before/after a refactor).
+#[test]
+#[ignore = "requires the city packs (WORLD_CITY_DATA, WORLD_MARKET_INDEX)"]
+fn open_network_fingerprint() {
+    use std::hash::{Hash, Hasher};
+    let dir = std::env::var("WORLD_CITY_DATA").unwrap();
+    let names = std::env::var("WORLD_SCENARIOS").unwrap_or_else(|_| "jak,indo".into());
+    for name in names.split(',') {
+        let save = scenario(name);
+        FORECAST.lock().unwrap().clear();
+        let files = manifest(&save, &dir, "jak");
+        let mut world = World::open(&save).unwrap();
+        let inputs = files.read().unwrap();
+        let (account, forecast) = inputs.account_and_forecast(&save, &mut world).unwrap();
+        let text = format!("{:?}|{:?}|{:?}|{:?}|{:?}", forecast.day_boardings(), forecast.city_days(), forecast.run_prices(), forecast.transfers_a_day(), forecast.day_stops());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        let save_after = world.api.save();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        save_after.hash(&mut h2);
+        eprintln!("FP {name}: forecast {:016x} ({} chars) world {:016x} lines {}", h.finish(), text.len(), h2.finish(), forecast.map_lines().len());
+        drop(account);
+    }
+}

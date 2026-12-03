@@ -174,7 +174,32 @@ impl Geography {
         zone
     }
 }
+/// The last complete plans (no boundary missing), by save and folder: `NativeRidership.inputs` asks
+/// for one at each forecast, trip lens, train preview and the all cities view, mostly of the same
+/// save, and each opened the world again (a network derive, ±2 s on a desktop for Seluruh Indonesia's
+/// 199 lines with its 67 boundaries read). A plan reads only the save and the release-pinned
+/// boundaries, so the same save in the same folder plans the same.
+static PLANS: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
+const KEPT_PLANS: usize = 4;
 pub(super) fn plan(bytes: &[u8], dir: &Path) -> Result<Value, String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (bytes, dir).hash(&mut h);
+    let key = h.finish();
+    if let Some((_, kept)) = PLANS.lock().ok().and_then(|p| p.iter().find(|(k, _)| *k == key).cloned()) {
+        return Ok(kept);
+    }
+    let planned = plan_now(bytes, dir)?;
+    if planned["missing"].as_array().is_some_and(|m| m.is_empty()) {
+        if let Ok(mut kept) = PLANS.lock() {
+            kept.retain(|(k, _)| *k != key);
+            kept.insert(0, (key, planned.clone()));
+            kept.truncate(KEPT_PLANS);
+        }
+    }
+    Ok(planned)
+}
+fn plan_now(bytes: &[u8], dir: &Path) -> Result<Value, String> {
     let mut world = World::open(bytes).ok_or("Simpanan tidak dapat dibaca")?;
     let api = &mut world.api;
     let mut xy = Vec::new();
@@ -259,6 +284,38 @@ pub extern "system" fn Java_world_nativegame_NativeRidership_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A plan with every boundary in is kept for the same save and folder; one still missing a
+    /// boundary is planned again, so the next asks after the download.
+    #[test]
+    fn complete_plans_are_kept_and_incomplete_ones_planned_again() {
+        let mut world = World::sandbox("jak", 106.82, -6.2);
+        let time = world.header["clock"].as_f64().unwrap();
+        let p = world.api.from_lonlat(106.82, -6.2);
+        world.build_service([p[0], p[1]], [p[0] + 3000., p[1]], "Uji", time).unwrap();
+        let save = world.save(time).unwrap();
+        let dir = std::env::temp_dir().join(format!("plan-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing: Vec<String> = plan(&save, &dir).unwrap()["missing"].as_array().unwrap().iter()
+            .map(|z| z.as_str().unwrap().to_owned()).collect();
+        assert!(missing.iter().any(|z| z == "jak"));
+        let square = json!({"features":[{"geometry":{"type":"Polygon","coordinates":[[[106.6,-6.4],[107.0,-6.4],[107.0,-6.0],[106.6,-6.0],[106.6,-6.4]]]}}]});
+        // the plan missing them was not kept: the boundaries downloaded since count
+        for id in &missing {
+            std::fs::write(dir.join(format!("{id}.boundary.geojson")), square.to_string()).unwrap();
+        }
+        let complete = plan(&save, &dir).unwrap();
+        assert_eq!(complete["missing"], json!([]));
+        assert!(complete["local"].as_array().unwrap().iter().any(|z| z == "jak"));
+        // kept: with the boundaries gone, the same save in the same folder plans as before
+        for id in &missing {
+            std::fs::remove_file(dir.join(format!("{id}.boundary.geojson"))).unwrap();
+        }
+        assert_eq!(plan(&save, &dir).unwrap(), complete);
+        // another save is planned on its own: no boundary in, its station's zone missing again
+        world.build_service([p[0], p[1] + 3000.], [p[0] + 3000., p[1] + 3000.], "Dua", time).unwrap();
+        assert_eq!(plan(&world.save(time).unwrap(), &dir).unwrap()["missing"], json!(["jak"]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     #[ignore = "requires network save and pinned geographic boundaries used by the web worker"]
     fn reference_coverage() {

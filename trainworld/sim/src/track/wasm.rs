@@ -2124,6 +2124,24 @@ impl TrackApi {
         self.fleet.iter().zip(CAR_PRICES).map(|(&count, price)| f64::from(count) * price).sum()
     }
 
+    /// [`Self::add_pack_streets`] without timing the bus lines again, for several packs in a row
+    /// followed by one [`Self::rework_buses`]: Android installs every pack the demand reaches, and
+    /// Seluruh Indonesia's 67 timed every bus and settled the trains of its 199 lines 67 times
+    /// (seconds per open on a desktop, twice per clock open).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_pack_streets_held(&mut self, zone_m: f64, x0: f64, y0: f64, w: u32, h: u32, pop: &[f32], jobs: &[f32], zone: &[u32], gx: &[u16], gy: &[u16], size: &[u8], cells9: &[u32], pack_lon: f64, pack_lat: f64) -> bool {
+        let Some(g) = StreetGrid::from_zones(zone_m, x0, y0, w, h, pop, jobs, zone, gx, gy, size, cells9, pack_lon, pack_lat) else { return false };
+        self.w.net.streets.grids.push(Arc::new(g));
+        true
+    }
+
+    /// The bus lines timed again on the street grids in (after [`Self::add_pack_streets_held`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn rework_buses(&mut self) {
+        self.w.rework_buses();
+    }
+
     /// Install the same immutable zone data on a native transactional edit candidate.
     pub fn copy_city_surface_from(&mut self, source: &Self) {
         self.apply_city_surface(source.city_surface());

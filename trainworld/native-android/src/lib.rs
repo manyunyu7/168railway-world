@@ -47,6 +47,8 @@ mod rail_detail;
 mod achievements;
 mod extras;
 mod signalling;
+#[cfg(test)]
+mod load_bench;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use jni::{
     objects::{JByteArray, JClass, JString},

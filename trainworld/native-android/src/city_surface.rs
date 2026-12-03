@@ -24,7 +24,30 @@ fn array<'a>(h: &Value, bin: &'a [u8], key: &str, dtype: &str, size: usize) -> O
     bin.get(start..start.checked_add(len)?)
 }
 // clock.worker.ts ensureStreets: packs predating the street grid use the default road speed.
+// One pack, its buses timed at once (the legacy solve's way; the app installs them all at once).
+#[cfg(test)]
 pub(super) fn install_streets(api: &mut trainworld_sim::track::wasm::TrackApi, h: &Value, cells: &[u8]) -> Option<bool> {
+    let added = add_streets(api, h, cells)?;
+    if added {
+        api.rework_buses();
+    }
+    Some(added)
+}
+/// `install_streets` for every pack in `packs` (header, cells), the bus lines timed again once after
+/// the last rather than after each: what `rework_buses` works out depends only on the grids in.
+pub(super) fn install_all_streets<'a>(
+    api: &mut trainworld_sim::track::wasm::TrackApi,
+    packs: impl IntoIterator<Item = (&'a Value, &'a [u8])>,
+) {
+    let mut added = false;
+    for (h, cells) in packs {
+        added |= add_streets(api, h, cells) == Some(true);
+    }
+    if added {
+        api.rework_buses();
+    }
+}
+fn add_streets(api: &mut trainworld_sim::track::wasm::TrackApi, h: &Value, cells: &[u8]) -> Option<bool> {
     let f32s = |name| Some(array(h, cells, name, "f32", 4)?.chunks_exact(4)
         .map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>());
     let u32s = |name| Some(array(h, cells, name, "u32", 4)?.chunks_exact(4)
@@ -32,7 +55,7 @@ pub(super) fn install_streets(api: &mut trainworld_sim::track::wasm::TrackApi, h
     let u16s = |name| Some(array(h, cells, name, "u16", 2)?.chunks_exact(2)
         .map(|v| u16::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>());
     let g = &h["gravity"];
-    Some(api.add_pack_streets(
+    Some(api.add_pack_streets_held(
         g["zone_m"].as_f64()?, g["grid_origin_m"][0].as_f64()?, g["grid_origin_m"][1].as_f64()?,
         g["grid"][0].as_u64()?.try_into().ok()?, g["grid"][1].as_u64()?.try_into().ok()?,
         &f32s("pop")?, &f32s("jobs")?, &u32s("zone")?, &u16s("zone_gx")?, &u16s("zone_gy")?,
