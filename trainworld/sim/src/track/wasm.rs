@@ -12,7 +12,7 @@
 
 use super::boarding::Boarding;
 use super::bridge;
-use super::cost::{BlockIndex, ClassGrid, GeoMask, MaskSet, NoWater, RunMask, Terrain, TransformedMask, UnionMask, WaterMask, WorldWater};
+use super::cost::{BlockIndex, ClassGrid, GeoMask, MaskSet, NoWater, RunMask, Terrain, SharedMask, TransformedMask, UnionMask, WaterMask, WorldWater};
 use super::frame::FrameKind;
 use super::geom::{self, design_radii, GeomIssue, Pi};
 use super::net::{CrossKind, EdgeData, GroupLook, Issue, LineData, LoopKind, Network, NodeData, StationData, Weekend};
@@ -36,6 +36,7 @@ fn built_days(days: &[u32]) -> Vec<i32> {
 }
 
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct TrackApi {
     w: TrackWorld,
     last: Option<EditResult>,
@@ -587,8 +588,8 @@ impl TrackApi {
             mask: Arc::new(RunMask::pack(cell, x0, y0, w, h, row.to_vec(), xs.to_vec())),
             offset: [offset_x, offset_y], scale: [scale_x, scale_y],
         };
-        let previous = std::mem::replace(&mut self.w.net.water_mask, Box::new(NoWater));
-        self.w.net.set_water_mask(Box::new(UnionMask(previous, Box::new(m))));
+        let previous = std::mem::replace(&mut self.w.net.water_mask, Arc::new(NoWater));
+        self.w.net.set_water_mask(Box::new(UnionMask(Box::new(SharedMask(previous)), Box::new(m))));
         self.w.reload();
     }
 

@@ -50,8 +50,10 @@ internal object Engine {
     @JvmStatic external fun forkSeed(handle: Long, clock: Double): Long
     @JvmStatic external fun forkFinish(seed: Long, roadDir: String): Long
     @JvmStatic external fun forkDrop(seed: Long)
-    /** [forkSeed] from a save just taken with [save] at the same clock (a panel edit's undo snapshot). */
-    @JvmStatic external fun forkSeedFrom(handle: Long, bytes: ByteArray, clock: Double): Long
+    /** A copy of the world for a panel edit, ready on the call (a clone of its memory: milliseconds
+     *  on the UI thread, which owns the world, where [forkSeed] + [forkFinish] took seconds on a big
+     *  world). Keeps the world's ids. Edit it on a worker, then [swapWorlds] or [close]; 0 if none. */
+    @JvmStatic external fun forkCopy(handle: Long, clock: Double, roadDir: String): Long
     @JvmStatic external fun requiredRoads(handle: Long, points: DoubleArray): String
     @JvmStatic external fun workshop(): Long
     @JvmStatic external fun build(handle: Long, points: DoubleArray, name: String, clock: Double, mode: Int, bends: DoubleArray): String
@@ -197,16 +199,11 @@ class NativeWorldActivity : Activity() {
     private fun peekOff(job: WorldEdit.Job<Any?>) {
         if (closed || handle == 0L) { job.ui(Result.failure(IllegalStateException("Dunia belum siap."))); return }
         val time = clock
-        val seed = Engine.forkSeed(handle, time)
-        if (seed == 0L) { job.ui(runCatching { job.native(handle, time) }); return }
-        val directory = RoadTileStore.directory(this).absolutePath
+        val candidate = Engine.forkCopy(handle, time, RoadTileStore.directory(this).absolutePath)
+        if (candidate == 0L) { job.ui(runCatching { job.native(handle, time) }); return }
         working(true)
         editWorker.execute {
-            val candidate = Engine.forkFinish(seed, directory)
-            val result = runCatching {
-                check(candidate != 0L) { "Dunia belum dapat disalin." }
-                job.native(candidate, time)
-            }
+            val result = runCatching { job.native(candidate, time) }
             Engine.close(candidate)
             runOnUiThread { working(false); if (!closed) job.ui(result) }
         }
@@ -1214,20 +1211,17 @@ class NativeWorldActivity : Activity() {
             Toast.makeText(this, "Cadangan untuk urungkan belum siap. Buka kembali dunia ini.", Toast.LENGTH_LONG).show()
             return
         }
-        val seed = Engine.forkSeedFrom(handle, before, time)
-        if (seed == 0L) { Toast.makeText(this, "Dunia belum dapat disalin.", Toast.LENGTH_LONG).show(); return }
+        val candidate = Engine.forkCopy(handle, time, RoadTileStore.directory(this).absolutePath)
+        if (candidate == 0L) { Toast.makeText(this, "Dunia belum dapat disalin.", Toast.LENGTH_LONG).show(); return }
         // the removal, the map after it and its save on a copy of the world off the UI thread (ANR
         // DemolitionPanel.remove / Engine.geometry on big worlds); the copy is then swapped in
         WorldEdit.busy = true
         val live = handle
         val surfaceAt = surfaceVersion
-        val directory = RoadTileStore.directory(this).absolutePath
         status.text = WORKING
         working(true)
         editWorker.execute {
-            val candidate = Engine.forkFinish(seed, directory)
             val outcome = runCatching {
-                check(candidate != 0L) { "Dunia belum dapat disalin." }
                 val result = JSONObject(DemolitionPanel.remove(candidate, kind, id, time, true))
                 if (result.has("error")) Triple(result, null, null)
                 else Triple(result, WorldGeometry.read(candidate), Engine.save(candidate, time))
@@ -2199,9 +2193,8 @@ class NativeWorldActivity : Activity() {
         editPanelThen { now, finish ->
             if (WorldEdit.busy) { try { job.ui(Result.failure(IllegalStateException(WorldEdit.WAIT))) } finally { finish() }; return@editPanelThen }
             WorldEdit.busy = true
-            val snapshot = beforePanelEdit
-            val seed = if (snapshot != null && snapshot.isNotEmpty()) Engine.forkSeedFrom(handle, snapshot, now) else Engine.forkSeed(handle, now)
-            if (seed == 0L) {
+            val candidate = Engine.forkCopy(handle, now, RoadTileStore.directory(this).absolutePath)
+            if (candidate == 0L) {
                 // no copy (an unsaveable world): the edit as it always ran
                 WorldEdit.busy = false
                 try { job.ui(runCatching { job.native(handle, now) }) } finally { finish() }
@@ -2209,16 +2202,11 @@ class NativeWorldActivity : Activity() {
             }
             val live = handle
             val surfaceAt = surfaceVersion
-            val directory = RoadTileStore.directory(this).absolutePath
             val previousStatus = status.text
             status.text = WORKING
             working(true)
             editWorker.execute {
-                val candidate = Engine.forkFinish(seed, directory)
-                val result = runCatching {
-                    check(candidate != 0L) { "Dunia belum dapat disalin." }
-                    job.native(candidate, now)
-                }
+                val result = runCatching { job.native(candidate, now) }
                 // the map after the edit, read here rather than on the UI thread (19 MB on Seluruh Indonesia)
                 val geometry = if (result.isSuccess) runCatching { WorldGeometry.read(candidate) }.getOrNull() else null
                 runOnUiThread {

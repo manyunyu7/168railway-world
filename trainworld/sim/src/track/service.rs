@@ -837,18 +837,91 @@ fn build_ferry(net: &Network, l: u32, r: &super::ferry::FerryRoute) -> LineSvc {
     ls
 }
 
-fn profile_for(net: &Network, l: u32, run: &Run, level: usize) -> Profile {
-    if net.line_bus[l as usize].is_some() || net.line_ferry[l as usize].is_some() {
+/// What `profile_for` reads of the network for line `l`: whether it is a bus or ferry line, its
+/// turnaround and its dwell (T-3600: plain values, so the profiles can be worked out on threads).
+#[derive(Clone, Copy)]
+struct ProfileIn {
+    road_or_water: bool,
+    turn: f64,
+    dwell: f64,
+}
+
+impl ProfileIn {
+    fn of(net: &Network, l: u32) -> Self {
+        let l = l as usize;
+        ProfileIn {
+            road_or_water: net.line_bus[l].is_some() || net.line_ferry[l].is_some(),
+            turn: net.line_turn[l] as f64,
+            dwell: net.line_dwell[l] as f64,
+        }
+    }
+}
+
+fn profile_for(run: &Run, at: ProfileIn, level: usize) -> Profile {
+    if at.road_or_water {
         return run.free.clone();
     }
-    let turn = net.line_turn[l as usize] as f64;
-    let mut dw = stand_times(run, net.line_dwell[l as usize] as f64, turn);
+    let turn = at.turn;
+    let mut dw = stand_times(run, at.dwell, turn);
     for (d, h) in dw.iter_mut().zip(&run.stop_holds[level]) {
         *d += h;
     }
     let mut p = run_profile(run, &dw, turn, &run.holds[level]);
     p.hold += run.stop_holds[level].iter().sum::<f64>();
     p
+}
+
+/// T-3600: the profiles of `jobs` (line, run, level), in their order. Each is a function of its
+/// run alone, so on a native build a long list is worked out on threads, each profile exactly as
+/// on one (a settle on a national network re-times hundreds of runs a round, seconds on one core);
+/// the web's wasm build works them out in turn.
+fn profiles_of(lines: &[LineSvc], jobs: &[(usize, usize, usize, ProfileIn)]) -> Vec<Profile> {
+    let one = |&(l, r, lev, at): &(usize, usize, usize, ProfileIn)| profile_for(&lines[l].runs[r], at, lev);
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = if jobs.len() >= PROFILE_THREADS_FROM {
+        let most = PROFILE_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(most))
+    } else {
+        1
+    };
+    #[cfg(target_arch = "wasm32")]
+    let workers = 1;
+    if workers <= 1 {
+        return jobs.iter().map(one).collect();
+    }
+    // runs differ a lot in length: each thread takes the next job as it finishes one
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, Profile)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = vec![];
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        out.push((i, one(job)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("profile thread")).collect()
+    });
+    done.sort_unstable_by_key(|x| x.0);
+    done.into_iter().map(|x| x.1).collect()
+}
+
+/// T-3600: below this many profiles a settle round works them out on one thread.
+#[cfg(not(target_arch = "wasm32"))]
+const PROFILE_THREADS_FROM: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+static PROFILE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(8);
+
+/// T-3600: the most threads a settle works profiles out on (1: one at a time, as the web does);
+/// 8 unless set. The results are the same whatever the number.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_profile_threads(n: usize) {
+    PROFILE_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Service {
@@ -931,6 +1004,9 @@ impl Service {
             }
         };
         let holds = capacity::holds_for(&self.cap, &self.lines, touched.map(|_| &affected[..]));
+        // the runs whose holds moved get new profiles, all worked out together (`profiles_of`)
+        let mut pending: Vec<(usize, [Vec<Vec<f64>>; 2], bool)> = vec![];
+        let mut jobs: Vec<(usize, usize, usize, ProfileIn)> = vec![];
         for (l, ls) in self.lines.iter_mut().enumerate() {
             if !ls.ok || !affected[l] {
                 continue;
@@ -942,6 +1018,7 @@ impl Service {
                 std::array::from_fn(|r| (0..LEVELS).map(|lev| ls.stop_to_stop_safe(r, lev)).collect())
             };
             let mut changed = false;
+            let at = ProfileIn::of(net, l as u32);
             for r in 0..2 {
                 for lev in 0..LEVELS {
                     let (h, sh) = &holds[l][r][lev];
@@ -949,11 +1026,18 @@ impl Service {
                     if forced || *h != run.holds[lev] || *sh != run.stop_holds[lev] {
                         run.holds[lev] = h.clone();
                         run.stop_holds[lev] = sh.clone();
-                        run.prof[lev] = profile_for(net, l as u32, run, lev);
+                        jobs.push((l, r, lev, at));
                         changed = true;
                     }
                 }
             }
+            pending.push((l, before, changed));
+        }
+        for (&(l, r, lev, _), p) in jobs.iter().zip(profiles_of(&self.lines, &jobs)) {
+            self.lines[l].runs[r].prof[lev] = p;
+        }
+        for (l, before, changed) in pending {
+            let ls = &mut self.lines[l];
             let resched = rescheduled.binary_search(&(l as u32)).is_ok();
             if changed || resched {
                 let stand = ls.close_stand(net, l as u32);

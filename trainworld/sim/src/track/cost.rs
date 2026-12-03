@@ -125,6 +125,14 @@ impl WaterMask for GeoMask {
     }
 }
 
+/// A mask held by more than one owner: a network and its copy share their water (`Network: Clone`).
+pub struct SharedMask(pub Arc<dyn WaterMask>);
+impl WaterMask for SharedMask {
+    fn is_water(&self, x: f64, y: f64) -> bool { self.0.is_water(x, y) }
+    fn covers(&self, x: f64, y: f64) -> bool { self.0.covers(x, y) }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+}
+
 /// Keep overlapping city rasters as a union: an uncovered point in one is not evidence of land.
 pub struct UnionMask(pub Box<dyn WaterMask>, pub Box<dyn WaterMask>);
 impl WaterMask for UnionMask {

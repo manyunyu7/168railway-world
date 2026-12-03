@@ -461,6 +461,7 @@ pub struct Derived {
     pub ways: Vec<u32>,
 }
 
+#[derive(Clone)]
 pub struct Network {
     /// The frame's origin (T-125, `frame.rs`).
     pub origin_lon: f64,
@@ -636,7 +637,7 @@ pub struct Network {
     /// CSR by edge id: lines whose path uses the edge, ascending.
     pub edge_lines_off: Vec<u32>,
     pub edge_lines: Vec<u32>,
-    pub water_mask: Box<dyn WaterMask>,
+    pub water_mask: std::sync::Arc<dyn WaterMask>,
     /// The terrain grids installed (T-1270): from the clock worker, not saved, and carried over to a
     /// loaded network like the water mask.
     pub terrain: Terrain,
@@ -963,7 +964,7 @@ impl Network {
             grid: Grid::default(),
             edge_lines_off: vec![0],
             edge_lines: vec![],
-            water_mask: Box::new(NoWater),
+            water_mask: std::sync::Arc::new(NoWater),
             terrain: Terrain::default(),
             roads: Roads::default(),
             streets: Default::default(),
@@ -1886,7 +1887,7 @@ impl Network {
     }
 
     pub fn set_water_mask(&mut self, mask: Box<dyn WaterMask>) {
-        self.water_mask = mask;
+        self.water_mask = mask.into();
         self.mask_epoch = self.mask_epoch.wrapping_add(1);
         for e in 0..self.edge_count() as u32 {
             if self.edge_ok(e) {
@@ -1900,7 +1901,7 @@ impl Network {
     /// `derive` does (T-1039: deriving the whole network for each zone's mask took 100 ms and more
     /// a mask with long track drawn). Nothing else an edge derives depends on water.
     pub fn add_water(&mut self, mask: Box<dyn WaterMask>, b: [f64; 4]) {
-        self.water_mask = mask;
+        self.water_mask = mask.into();
         self.mask_epoch = self.mask_epoch.wrapping_add(1);
         self.rework_ground(b, Ground::Water);
     }
