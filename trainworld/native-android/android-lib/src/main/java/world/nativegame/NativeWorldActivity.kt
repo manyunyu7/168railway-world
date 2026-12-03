@@ -57,7 +57,10 @@ internal object Engine {
     @JvmStatic external fun build(handle: Long, points: DoubleArray, name: String, clock: Double, mode: Int, bends: DoubleArray): String
     @JvmStatic external fun open(bytes: ByteArray): Long
     @JvmStatic external fun guide(handle: Long, bit: Int, card: Int): String
+    /** The map's geometry as JSON text (~19 MB on Seluruh Indonesia): read [WorldGeometry.read] instead. */
     @JvmStatic external fun geometry(handle: Long): String
+    /** The map's geometry packed (Rust `geometry_bin.rs`), decoded by [WorldGeometry]. */
+    @JvmStatic external fun geometryBin(handle: Long): ByteArray?
     @JvmStatic external fun previewArchive(handle:Long,time:Double):ByteArray?
     @JvmStatic external fun trainScene(handle:Long,time:Double,x:Float,y:Float,halfWidth:Float,halfHeight:Float,detail:Int):FloatArray
     @JvmStatic external fun positions(handle: Long, time: Double): FloatArray
@@ -638,7 +641,7 @@ class NativeWorldActivity : Activity() {
                 val knownCities = linkedSetOf(homeCity)
                 var expandedSave: ByteArray? = null
                 try {
-                    geometry=JSONObject(Engine.geometry(loaded))
+                    geometry=WorldGeometry.read(loaded)
                     val opened = geometry.optJSONArray("opened")
                     if (opened != null) for (i in 0 until opened.length()) knownCities.add(opened.getString(i))
                     knownCities.add(city.id)
@@ -903,7 +906,7 @@ class NativeWorldActivity : Activity() {
             options.add("Celengan kota" to { openFinance() })
             options.add("Pencapaian" to { openProgress() })
             options.add("Tutorial bermain" to { chooseTutorial() })
-            options.add("Diagram jaringan" to { StudioNetworkDiagram.show(this, JSONObject(Engine.geometry(handle)), cityStore.city(focusId ?: city.id).name, ::openStation, map.cityLayer, ::openServiceDetails) })
+            options.add("Diagram jaringan" to { StudioNetworkDiagram.show(this, WorldGeometry.read(handle), cityStore.city(focusId ?: city.id).name, ::openStation, map.cityLayer, ::openServiceDetails) })
             options.add("Cetak biru & konstruksi" to { withCommittedWorld { chooseConstruction() } })
             options.add("Tampilan peta" to { StudioGameSettings.show(this) {
                 map.displaySettings = StudioGameSettings.read(this)
@@ -1221,7 +1224,7 @@ class NativeWorldActivity : Activity() {
                 check(candidate != 0L) { "Dunia belum dapat disalin." }
                 val result = JSONObject(DemolitionPanel.remove(candidate, kind, id, time, true))
                 if (result.has("error")) Triple(result, null, null)
-                else Triple(result, JSONObject(Engine.geometry(candidate)), Engine.save(candidate, time))
+                else Triple(result, WorldGeometry.read(candidate), Engine.save(candidate, time))
             }
             runOnUiThread {
                 WorldEdit.busy = false
@@ -1634,7 +1637,7 @@ class NativeWorldActivity : Activity() {
         history.record(label, before)
         WorldSound.blueprint(label)
         worldChanged = true
-        map.load(JSONObject(Engine.geometry(handle)), refit = false)
+        map.load(WorldGeometry.read(handle), refit = false)
         updateSummary(); lastStatus = -1; troubleKey = ""; refresh(); updateControls()
         writeSave()
         return result
@@ -1849,7 +1852,7 @@ class NativeWorldActivity : Activity() {
                 val built=JSONObject(NativeConstruction.rail(candidate,coords,spec.level,spec.wireKind,spec.tracks,
                     time,true,spec.speed,spec.flySpeed,spec.autoRamp,spec.flying,spec.radius,true,false,profile))
                 check(!built.has("error")) { built.optString("error") }
-                JSONObject(Engine.geometry(candidate)) to Engine.save(candidate,time)
+                WorldGeometry.read(candidate) to Engine.save(candidate,time)
             }
             runOnUiThread {
                 placingRail=false
@@ -2002,7 +2005,7 @@ class NativeWorldActivity : Activity() {
                 check(!built.has("error")) { built.optString("error") }
                 val save=Engine.save(candidate,editTime)
                 check(save.isNotEmpty()) { "Simpanan rancangan belum siap." }
-                Triple(JSONObject(Engine.geometry(candidate)),save,built.optDouble("cost",balanceBefore-NativeFinance.balance(candidate,editTime)))
+                Triple(WorldGeometry.read(candidate),save,built.optDouble("cost",balanceBefore-NativeFinance.balance(candidate,editTime)))
             }
             runOnUiThread {
                 if(closed || mapQuote!==quote || handle!=quote.activeHandle || result.isFailure) {
@@ -2211,7 +2214,7 @@ class NativeWorldActivity : Activity() {
                     job.native(candidate, now)
                 }
                 // the map after the edit, read here rather than on the UI thread (19 MB on Seluruh Indonesia)
-                val geometry = if (result.isSuccess) runCatching { JSONObject(Engine.geometry(candidate)) }.getOrNull() else null
+                val geometry = if (result.isSuccess) runCatching { WorldGeometry.read(candidate) }.getOrNull() else null
                 runOnUiThread {
                     WorldEdit.busy = false
                     working(false)
@@ -2278,7 +2281,7 @@ class NativeWorldActivity : Activity() {
             val result = runCatching {
                 candidate = CitySurface.open(target.bytes, surface)
                 check(candidate != 0L) { "Cadangan edit tidak dapat dibuka." }
-                JSONObject(Engine.geometry(candidate))
+                WorldGeometry.read(candidate)
             }
             Engine.close(surface)
             runOnUiThread {
@@ -2473,7 +2476,7 @@ class NativeWorldActivity : Activity() {
                             // the simulation moves the clock and the cash, rarely what the map draws:
                             // its geometry (19 MB for Seluruh Indonesia) is read only when that changed
                             val key = JSONObject(CitySurface.geometryKey(candidate))
-                            val g = if (key.getString("key") == drawn) null else JSONObject(Engine.geometry(candidate))
+                            val g = if (key.getString("key") == drawn) null else WorldGeometry.read(candidate)
                             key to g
                         }
                         Engine.close(surface)
@@ -2491,7 +2494,7 @@ class NativeWorldActivity : Activity() {
                                             Engine.swapWorlds(handle, candidate)
                                             clock = time
                                             if (geometry != null || committedVersion != map.trainNetworkVersion) {
-                                                map.load(geometry ?: JSONObject(Engine.geometry(handle)), refit = false, keepTrainLoads = true)
+                                                map.load(geometry ?: WorldGeometry.read(handle), refit = false, keepTrainLoads = true)
                                                 committedDrawing = key.getString("key")
                                                 committedVersion = map.trainNetworkVersion
                                                 updateSummary()
@@ -3596,12 +3599,11 @@ internal class NetworkView(context: Context):View(context) {
         val tracks = data.optJSONArray("tracks")
         for (index in 0 until (tracks?.length() ?: 0)) {
             val track = tracks!!.getJSONObject(index)
-            val points = track.getJSONArray("points")
             val style = RailStyle(track.getInt("level"),track.getInt("kind"),track.getInt("tracks"))
             val built=track.optBoolean("built",true)
             val path = if(built) infrastructure.getOrPut(style) { Path() } else blueprintPath
             if(!built) hasPlans=true
-            val coords = FloatArray(points.length()) { points.getDouble(it).toFloat() }
+            val coords = WorldGeometry.points(track)
             val length = if(track.has("length")) track.getDouble("length") else
                 (2 until coords.size step 2).sumOf { j -> kotlin.math.hypot((coords[j]-coords[j-2]).toDouble(),(coords[j+1]-coords[j-1]).toDouble()) }
             if(built) pieces.add(RailPiece(track.getInt("id"),coords,RailInfo(style.level,track.optInt("topLevel",style.level),style.kind,style.tracks,length,track.optDouble("speed"))))
@@ -3616,12 +3618,11 @@ internal class NetworkView(context: Context):View(context) {
         bands.load(data); rails.load(data); LineVisibility.refresh(trainEngine())
         val routes=data.getJSONArray("routes")
         for(i in 0 until routes.length()) {
-            val row=routes.getJSONObject(i);val points=row.getJSONArray("points")
+            val row=routes.getJSONObject(i)
             val path=Path()
-            val xy=FloatArray(points.length())
-            for(j in 0 until points.length() step 2) {
-                val x=points.getDouble(j).toFloat();val y=points.getDouble(j+1).toFloat()
-                xy[j]=x; xy[j+1]=y
+            val xy=WorldGeometry.points(row)
+            for(j in 0 until xy.size-1 step 2) {
+                val x=xy[j];val y=xy[j+1]
                 if(j==0) path.moveTo(x,y) else path.lineTo(x,y)
             }
             routeXY.add(row.getInt("id") to xy)

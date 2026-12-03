@@ -61,5 +61,5 @@ internal object WorldEdit {
     const val WAIT = "Perubahan sebelumnya masih dihitung. Coba lagi sebentar."
 
     /** The map's geometry now: the one read with the edit when there is one, else the world's. */
-    fun geometryOf(handle: Long): JSONObject = geometry ?: JSONObject(Engine.geometry(handle))
+    fun geometryOf(handle: Long): JSONObject = geometry ?: WorldGeometry.read(handle)
 }

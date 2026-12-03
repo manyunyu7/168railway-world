@@ -51,22 +51,21 @@ internal class RailLayer(private val density: Float) {
         val tracks = data.optJSONArray("tracks")
         for (i in 0 until (tracks?.length() ?: 0)) {
             val t = tracks!!.getJSONObject(i)
-            val p = t.getJSONArray("points")
-            if (p.length() < 4) continue
-            val xy = FloatArray(p.length()) { p.getDouble(it).toFloat() }
+            val xy = WorldGeometry.points(t)
+            if (xy.size < 4) continue
             val crossover = t.optBoolean("crossover")
             val kind = when (t.optInt("kind")) { 1 -> 1; 2, 3 -> 2; else -> 0 }
             val double = t.optInt("tracks", 1) >= 2 && !crossover
             share[t.getInt("id")] = lineClass(t)
             val built = t.optBoolean("built", true)
             val level = t.optInt("level")
-            val h = t.optJSONArray("heights")
+            val h = WorldGeometry.ints(t, "heights")
             val normal = mitres(xy)
             val n = xy.size / 2
             // each segment's height: below ground, at grade or raised, by its ends' heights on a ramp
             fun cls(j: Int): Int {
                 if (!built) return 0
-                val z = if (h != null && h.length() == n) (h.getInt(j) + h.getInt(j + 1)) / 20f else level.toFloat()
+                val z = if (h != null && h.size == n) (h[j] + h[j + 1]) / 20f else level.toFloat()
                 return if (z <= -.5f) -1 else if (z >= .5f) 1 else 0
             }
             var j = 0
@@ -86,12 +85,11 @@ internal class RailLayer(private val density: Float) {
         val list = data.optJSONArray("routes") ?: return
         for (i in 0 until list.length()) {
             val r = list.getJSONObject(i)
-            val p = r.getJSONArray("points")
-            if (p.length() < 4) continue
-            val xy = FloatArray(p.length()) { p.getDouble(it).toFloat() }
-            val at = r.optJSONArray("at")
+            val xy = WorldGeometry.points(r)
+            if (xy.size < 4) continue
+            val at = WorldGeometry.ints(r, "at")
             val n = xy.size / 2
-            fun cls(j: Int) = if (at == null || at.length() != n) LINE_SINGLE else share[at.getInt(j + 1) shr 1] ?: LINE_SINGLE
+            fun cls(j: Int) = if (at == null || at.size != n) LINE_SINGLE else share[at[j + 1] shr 1] ?: LINE_SINGLE
             val runs = mutableListOf<LineRun>()
             var j = 0
             while (j < n - 1) {
