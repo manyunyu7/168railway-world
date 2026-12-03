@@ -20,5 +20,12 @@ pub(super) fn open(index: &[u8], drives: &[u8], zones: &[&str]) -> Result<Interc
     }
     let mut market = packs.market()?;
     market.set_sampled(true);
+    #[cfg(test)]
+    if FAR_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        market.set_far_chunks(false);
+    }
     Ok(market)
 }
+/// Tests: the far place pairs not dealt over their places' zones (`IntercityApi::set_far_chunks`).
+#[cfg(test)]
+pub(super) static FAR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

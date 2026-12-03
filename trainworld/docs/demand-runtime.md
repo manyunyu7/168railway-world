@@ -274,6 +274,21 @@ cluster is re-keyed to the new network unsolved (`held`, `heldQ` and its capacit
 the new `sig`); one last solved with its market apart (T-1607) is re-keyed and then kept apart as
 below. `?perfOff=noise` keeps a cluster only on exactly the network it solved. Every worker splits
 the same way from the same inputs. `?perfOff=clusters` solves everything as one cluster, as before T-326.
+On Android (`native-android/src/demand/clusters.rs`) the clock's forecast splits the same way
+(a passage joins its two stations too) and keeps each cluster solved, by a key of its own network,
+cities, market zones, fares and files, for the two networks the solve cache holds: a cluster with
+the same key is read again, the others solved one after another, each with a market part of its own
+(`IntercityApi::beside`) where market zones are in it. The forecast is its clusters' added up
+(`Forecast::absorb`), as the trip rows are; a city with no market part reads the composed market,
+which has no network, for its trips across the zone line. There is no noise rule: a cluster is kept
+only on the very network it was solved on. The lines no population reaches are a cluster of their
+own with no riders. A network whose long-distance lines join every city (Java in Seluruh Indonesia)
+is one cluster and solves whole after any edit there. Without the market a cluster's figures are
+the whole solve's to rounding; with it they match to about 1e-4 (Seluruh Indonesia, real packs:
+boardings a day +0.0001%, the worst line 0.017%), since the market's capacity cut (the share of all
+its rail trips that still fit) and its settled test are taken over the part, not every cluster.
+The solve reads the world `Inputs::solved` is handed, its packs' streets installed once
+(`city_surface::install_all_streets`).
 
 ## Each population on its reach
 

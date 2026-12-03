@@ -28,7 +28,7 @@ fn normalized(map: &Regions) -> Regions {
         .map(|(k, v)| (k.clone(), v / total))
         .collect()
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 #[cfg_attr(test, derive(Debug))]
 struct Period {
     board: Vec<f32>,
@@ -42,7 +42,7 @@ struct Period {
     extra: f64,
     base_extra: f64,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 #[cfg_attr(test, derive(Debug))]
 struct Line {
     days: [[Period; 5]; 7],
@@ -63,7 +63,7 @@ struct Line {
     rate: f64,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct Forecast {
     lines: BTreeMap<u32, Line>,
@@ -91,6 +91,98 @@ impl Forecast {
     /// `city_days`: per local zone [trips, rail, walk, unserved] a day on the average day
     pub(super) fn city_days(&self) -> &BTreeMap<String, [f64; 4]> {
         &self.city_days
+    }
+    /// Adds the forecast of a demand cluster (`demand::clusters`): its lines (which no other
+    /// cluster has), and its trips, cities, transfers and cars parked to this one's. The clusters
+    /// share no rider, so the whole network's forecast is its clusters' added up.
+    pub(super) fn absorb(&mut self, part: &Forecast) {
+        for (&id, line) in &part.lines {
+            self.lines.insert(id, line.clone());
+        }
+        for (t, v) in self.trips.iter_mut().zip(part.trips) {
+            *t += v;
+        }
+        for (mine, theirs) in self.regional_trips.iter_mut().zip(&part.regional_trips) {
+            for (k, v) in theirs {
+                add(mine, k, *v);
+            }
+        }
+        for (city, v) in &part.city_days {
+            let row = self.city_days.entry(city.clone()).or_default();
+            for (r, x) in row.iter_mut().zip(v) {
+                *r += x;
+            }
+        }
+        for (k, v) in &part.transfers {
+            *self.transfers.entry(*k).or_default() += v;
+        }
+        for (&n, &v) in &part.parked {
+            *self.parked.entry(n).or_default() += v;
+        }
+    }
+    /// Every figure, named, for comparing two forecasts (`demand::clusters`' tests).
+    #[cfg(test)]
+    pub(super) fn figures(&self) -> Vec<(String, f64)> {
+        let mut out = vec![];
+        let mut put = |name: String, v: &[f64]| {
+            for (i, x) in v.iter().enumerate() {
+                out.push((format!("{name}[{i}]"), *x));
+            }
+        };
+        let f = |v: &[f32]| v.iter().map(|&x| f64::from(x)).collect::<Vec<_>>();
+        let regions = |m: &Regions| m.iter().map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>();
+        for (id, l) in &self.lines {
+            for (d, day) in l.days.iter().enumerate() {
+                for (q, p) in day.iter().enumerate() {
+                    let at = format!("line {id} day {d} period {q}");
+                    put(format!("{at} board"), &f(&p.board));
+                    put(format!("{at} alight"), &f(&p.alight));
+                    put(format!("{at} arrive"), &f(&p.arrive));
+                    put(format!("{at} sums"), &[p.km, p.paid_km, p.scaled_board, p.extra, p.base_extra]);
+                    for (k, v) in regions(&p.regional_board) {
+                        put(format!("{at} regional board {k}"), &[v]);
+                    }
+                    for (k, v) in regions(&p.regional_km) {
+                        put(format!("{at} regional km {k}"), &[v]);
+                    }
+                }
+            }
+            put(format!("line {id} segments"), &l.segments);
+            for (k, v) in l.purpose_segments.iter().enumerate() {
+                put(format!("line {id} purpose segments {k}"), v);
+            }
+            for (k, v) in l.purpose_periods.iter().enumerate() {
+                for (q, v) in v.iter().enumerate() {
+                    put(format!("line {id} purpose {k} period {q}"), &f(v));
+                }
+            }
+            put(format!("line {id} incoming"), &l.incoming);
+            put(format!("line {id} scales"), &l.scales.concat());
+            for (k, v) in regions(&l.run) {
+                put(format!("line {id} run {k}"), &[v]);
+            }
+            put(format!("line {id} fares"), &[l.own, l.rate_multiple, l.base, l.rate]);
+            put(format!("line {id} zones {:?}", l.zones), &[0.]);
+        }
+        put("trips".into(), &self.trips);
+        for (d, m) in self.regional_trips.iter().enumerate() {
+            for (k, v) in regions(m) {
+                put(format!("regional trips {d} {k}"), &[v]);
+            }
+        }
+        for (k, v) in &self.city_days {
+            put(format!("city {k}"), v);
+        }
+        for (k, v) in &self.transfers {
+            put(format!("transfer {k:?}"), &[*v]);
+        }
+        for (k, v) in &self.parked {
+            put(format!("parked {k}"), &[*v]);
+        }
+        for (k, v) in &self.parked_before {
+            put(format!("parked before {k}"), &[*v]);
+        }
+        out
     }
     pub(super) fn set_layout(&mut self, cities: &[String]) {
         self.city_ids = cities.to_vec();

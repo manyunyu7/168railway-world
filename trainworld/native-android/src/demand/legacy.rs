@@ -510,7 +510,7 @@ pub(super) fn solve_v0(
                     fill.put(rows.map(|zones| {
                         zones
                             .into_iter()
-                            .map(|(zone, rows)| (zone, pack_cells(world_frame, &rows)))
+                            .map(|(zone, rows)| (zone, pack_cells(world_frame, &rows).into()))
                             .collect()
                     }))
                 });
@@ -629,7 +629,7 @@ mod progress {
         solve(&save, &packs, &[0], None, None, None, None).unwrap();
         assert_eq!(open_progress(), 0.25);
         // the rounds' share
-        let r = Rounds { done: 0.into(), total: 25, report: true };
+        let r = Rounds { done: 0.into(), total: 25, report: true, share: (0., 1.) };
         for _ in 0..25 {
             r.tick();
         }

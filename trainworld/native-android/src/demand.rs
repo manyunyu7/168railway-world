@@ -159,12 +159,14 @@ struct Rounds {
     done: std::sync::atomic::AtomicUsize,
     total: usize,
     report: bool,
+    /// the share of the open's rounds this solve is: start, length (a demand cluster's)
+    share: (f32, f32),
 }
 impl Rounds {
     fn tick(&self) {
         let done = self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if (self.report || followed()) && self.total > 0 {
-            let f = done.min(self.total) as f32 / self.total as f32;
+            let f = self.share.0 + self.share.1 * done.min(self.total) as f32 / self.total as f32;
             raise_open_progress(SETUP_SHARE + (1. - SETUP_SHARE - ACCOUNT_SHARE) * f);
         }
     }
@@ -352,6 +354,7 @@ fn run_periods(
     mut market: Option<&mut Intercity>,
     periods: &[usize],
     report: bool,
+    share: (f32, f32),
 ) -> Vec<(Result<PeriodRun, String>, Slots)> {
     let gate = Gate::new(solve_threads());
     // Progress per population pass (each city's commuters and outings) and per market round, not
@@ -361,6 +364,7 @@ fn run_periods(
         done: 0.into(),
         total: 5 * periods.len() * (2 * cities.len() + usize::from(market.is_some())),
         report,
+        share,
     };
     let mut held: Vec<Slots> = periods
         .iter()
@@ -417,8 +421,11 @@ pub(super) const ALL_ZONES: &str = "*";
 /// a solve, in its zone order.
 pub(super) type ZoneRows = Vec<(String, Vec<f64>)>;
 /// `ZoneRows` packed for the map (`pack_cells`), per local zone.
-pub(super) type ZoneCells = Vec<(String, Vec<f32>)>;
+/// (shared: a demand cluster's rows are its network's too, `clusters`)
+pub(super) type ZoneCells = Vec<(String, std::sync::Arc<[f32]>)>;
 /// Which trip rows a solve also works out (`solve`'s `cells`).
+// (the clock's forecast solves by clusters, `clusters::solve`; these serve `solve` and its tests)
+#[allow(dead_code)]
 pub(super) enum TripRows<'a> {
     /// zone `.0`'s rows (`ALL_ZONES`: every zone's), with each filter purpose's when `.1`, into
     /// `.2` before the solve returns
@@ -533,7 +540,7 @@ fn lens_stage(stage: i32) {
     LENS_STAGE.store(stage, std::sync::atomic::Ordering::Relaxed);
 }
 /// `rows`' zone `id` (`ALL_ZONES`: each zone's in turn) as one run of rows; None for no such zone.
-fn zone_rows<T: Copy>(rows: &[(String, Vec<T>)], id: &str) -> Option<Vec<T>> {
+fn zone_rows<T: Copy, V: std::ops::Deref<Target = [T]>>(rows: &[(String, V)], id: &str) -> Option<Vec<T>> {
     let mut out = Vec::new();
     let mut found = false;
     for (zone, part) in rows {
@@ -555,50 +562,52 @@ fn pack_cells(frame: Frame, rows: &[f64]) -> Vec<f32> {
     }
     packed
 }
-fn solve(
-    save: &[u8],
-    packs: &[LocalPack],
-    periods: &[usize],
-    market_input: Option<MarketInput>,
-    account: Option<&mut super::passenger_account::Forecast>,
-    geo: Option<&crate::demand_zones::Geography>,
-    // the zone whose trip rows to write, and whether with each filter purpose's (`trip_cells`)
-    cells: Option<TripRows>,
-) -> Result<Vec<Value>, String> {
-    prof::mark("before solve");
-    let mut world = World::open(save).ok_or("Simpanan tidak dapat dibaca")?;
-    install_streets(&mut world, packs)?;
-    prof::mark("solve: open save + install streets");
-    solve_on(&mut world, packs, periods, market_input, account, geo, cells)
+/// The network a solve gives its populations: the running lines with two or more stops, their
+/// stations in node order, and what the solvers read per station, line, stop and route node (a
+/// line's route nodes are its run 0's stops then its run 1's, `2n` in a row). A demand cluster's
+/// network is one of these too (`clusters::subset`).
+#[derive(Clone, Default)]
+pub(super) struct Net {
+    /// per line: its id, stop count, trains an hour at each demand level, cars, tram and ferry flags
+    pub(super) line_ids: Vec<u32>,
+    pub(super) counts: Vec<u32>,
+    pub(super) tph: Vec<f32>,
+    pub(super) cars: Vec<f32>,
+    pub(super) tram: Vec<u8>,
+    pub(super) ferry: Vec<u8>,
+    /// per stop (lines in turn): its station, its reverse run's station, its bus stretch's points
+    pub(super) stops: Vec<u32>,
+    pub(super) reverse: Vec<u32>,
+    pub(super) catch_n: Vec<u32>,
+    /// the bus stretches' points, longitude and latitude, stop by stop
+    pub(super) catch_ll: Vec<f64>,
+    /// per line, `6n`: each run's three demand levels' run times
+    pub(super) times: Vec<f32>,
+    /// per route node: the hop's km and its fare multipliers
+    pub(super) hop_km: Vec<f32>,
+    pub(super) base_mul: Vec<f32>,
+    pub(super) rate_mul: Vec<f32>,
+    /// per period, per route node, two numbers (empty: every one 1)
+    pub(super) span: Vec<f32>,
+    /// per station: longitude and latitude, x and y in the world frame, its node, upgrades and
+    /// complex (the complex's first station)
+    pub(super) ll: Vec<f64>,
+    pub(super) xy: Vec<f64>,
+    pub(super) nodes: Vec<u32>,
+    pub(super) upgrades: Vec<u8>,
+    pub(super) complexes: Vec<u32>,
+    /// station pairs a passage joins
+    pub(super) passages: Vec<u32>,
+    /// Android's extras (`extras::demand_terms`): per station, per station, per line (each empty: none)
+    pub(super) terms: (Vec<f32>, Vec<f32>, Vec<f32>),
 }
-/// Every pack's street speeds into `world` (its buses timed on them), as the solve needs them.
-fn install_streets(world: &mut World, packs: &[LocalPack]) -> Result<(), String> {
-    let headers = packs
-        .iter()
-        .map(|p| serde_json::from_str::<Value>(&p.header))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    super::city_surface::install_all_streets(
-        &mut world.api,
-        headers.iter().zip(packs).map(|(h, p)| (h, &p.cells[..])),
-    );
-    Ok(())
+impl Net {
+    pub(super) fn stations(&self) -> usize {
+        self.nodes.len()
+    }
 }
-/// `solve` on `world`, the save as opened with every pack's streets in (`install_streets`): the
-/// clock's open hands its own editor world rather than opening and timing the save a second time.
-#[allow(clippy::too_many_arguments)]
-fn solve_on(
-    world: &mut World,
-    packs: &[LocalPack],
-    periods: &[usize],
-    market_input: Option<MarketInput>,
-    mut account: Option<&mut super::passenger_account::Forecast>,
-    geo: Option<&crate::demand_zones::Geography>,
-    cells: Option<TripRows>,
-) -> Result<Vec<Value>, String> {
-    let first = packs.first().ok_or("Paket kota tidak tersedia")?;
-    let fares = super::fares::Fares::read(&world.header["fares"], &first.country);
-    let api = &mut world.api;
+/// Each pack's city id and frame.
+fn pack_frames(packs: &[LocalPack]) -> Result<Vec<(String, Frame)>, String> {
     let mut frames = Vec::new();
     for pack in packs {
         let city: Value = serde_json::from_str(&pack.header).map_err(|e| e.to_string())?;
@@ -612,6 +621,16 @@ fn solve_on(
             ),
         ));
     }
+    Ok(frames)
+}
+/// The network of `api` as the populations take it; `before` is the cars parked in the last solve
+/// of this network (the car parks' room, `extras`).
+fn network(
+    api: &mut trainworld_sim::track::wasm::TrackApi,
+    header: &Value,
+    fares: &super::fares::Fares,
+    before: &std::collections::BTreeMap<u32, f64>,
+) -> Result<Net, String> {
     let nodes = api.nodes_info();
     let mut coords: HashMap<u32, (f64, f64)> = nodes
         .chunks_exact(10)
@@ -641,23 +660,25 @@ fn solve_on(
         ids.extend(stops.iter().chain(&back).copied());
         lines.push((id, row, stops, back));
     }
-    let mut ll_all = Vec::new();
+    let mut net = Net::default();
     let mut ix = HashMap::new();
     for id in ids {
-        ix.insert(id, (ll_all.len() / 2) as u32);
+        ix.insert(id, (net.ll.len() / 2) as u32);
         let (x, y) = coords[&id];
-        let ll = api.to_lonlat(f64::from(x as f32), f64::from(y as f32));
-        ll_all.extend_from_slice(&ll[..2]);
+        let (x, y) = (f64::from(x as f32), f64::from(y as f32));
+        let ll = api.to_lonlat(x, y);
+        net.ll.extend_from_slice(&ll[..2]);
+        net.xy.extend([x, y]);
+        net.nodes.push(id);
     }
-    let (mut counts, mut stops, mut reverse, mut times, mut tph, mut cars) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
     for (id, row, served, back) in &lines {
         let n = served.len();
-        counts.push(n as u32);
-        stops.extend(served.iter().map(|id| ix[id]));
-        reverse.extend(back.iter().map(|id| ix[id]));
-        tph.extend(row[5..8].iter().map(|v| *v as f32));
-        cars.push(if api.is_bus(*id) {
+        net.line_ids.push(*id);
+        net.counts.push(n as u32);
+        net.stops.extend(served.iter().map(|id| ix[id]));
+        net.reverse.extend(back.iter().map(|id| ix[id]));
+        net.tph.extend(row[5..8].iter().map(|v| *v as f32));
+        net.cars.push(if api.is_bus(*id) {
             1. / 3.
         } else if api.is_ferry(*id) {
             2.
@@ -680,7 +701,7 @@ fn solve_on(
                 if api.line_loop(*id) == 1 {
                     v[if run == 0 { n - 1 } else { 0 }] = row[19].max(1.) as f32
                 }
-                times.extend(v);
+                net.times.extend(v);
             }
         }
     }
@@ -691,19 +712,19 @@ fn solve_on(
         }
     }
     let mut complexes: Vec<u32> = (0..ix.len() as u32).collect();
-    let net = &api.world().net;
+    let world_net = &api.world().net;
     for (&station, &index) in &ix {
-        if station as usize >= net.node_count() || complexes[index as usize] != index {
+        if station as usize >= world_net.node_count() || complexes[index as usize] != index {
             continue;
         }
-        let members = net.built_complex_of(station);
+        let members = world_net.built_complex_of(station);
         if let Some(group) = members.iter().filter_map(|s| ix.get(s)).min().copied() {
             for member in members.iter().filter_map(|s| ix.get(s)) {
                 complexes[*member as usize] = group;
             }
         }
     }
-    for (id, hall) in net.buildings.iter().enumerate() {
+    for (id, hall) in world_net.buildings.iter().enumerate() {
         if hall.is_some() {
             for member in api.building_members(id as u32) {
                 if let Some(&slot) = ix.get(&member) {
@@ -712,37 +733,31 @@ fn solve_on(
             }
         }
     }
-    let mut passages = vec![];
+    net.upgrades = upgrades;
+    net.complexes = complexes;
     for pair in api.station_links().chunks_exact(2) {
         if let (Some(a), Some(b)) = (ix.get(&pair[0]), ix.get(&pair[1])) {
-            passages.extend([*a, *b]);
+            net.passages.extend([*a, *b]);
         }
     }
     // Android's paid parking and adverts (`extras`): the solve's stations in order
-    let mut nodes = vec![0u32; ix.len()];
-    for (&id, &i) in &ix {
-        nodes[i as usize] = id;
-    }
-    let line_ids: Vec<u32> = lines.iter().map(|l| l.0).collect();
-    let empty = std::collections::BTreeMap::new();
-    let before = account.as_deref().map_or(&empty, |a| a.parked_before());
-    let terms = crate::extras::demand_terms(&world.header, &api, &nodes, &line_ids, before)
+    net.terms = crate::extras::demand_terms(header, api, &net.nodes, &net.line_ids, before)
         .unwrap_or_default();
-    let mut span = vec![1.; 10 * stops.len()];
+    let all = net.stops.len();
+    let mut span = vec![1.; 10 * all];
     let mut off = 0;
-    let (mut tram, mut ferry, mut catch_n, mut catch_ll) = (vec![], vec![], vec![], vec![]);
     for (id, _, ss, _) in &lines {
         let n = ss.len();
         let part = api.line_span(*id);
         if part.len() == 10 * n {
             for q in 0..5 {
-                span[2 * (q * stops.len() + off)..2 * (q * stops.len() + off + n)]
+                span[2 * (q * all + off)..2 * (q * all + off + n)]
                     .copy_from_slice(&part[2 * q * n..2 * (q + 1) * n]);
             }
         }
         off += n;
-        tram.push(api.line_tram(*id) as u8);
-        ferry.push(api.is_ferry(*id) as u8);
+        net.tram.push(api.line_tram(*id) as u8);
+        net.ferry.push(api.is_ferry(*id) as u8);
         let catches = if api.is_bus(*id) {
             api.bus_catches(*id)
         } else {
@@ -751,7 +766,7 @@ fn solve_on(
         let mut k = 0;
         for _ in 0..n {
             let count = catches.get(k).copied().unwrap_or(0.) as usize;
-            catch_n.push(count as u32);
+            net.catch_n.push(count as u32);
             if k < catches.len() {
                 k += 1;
             }
@@ -760,43 +775,88 @@ fn solve_on(
             }
             for v in catches[k..k + 2 * count].chunks_exact(2) {
                 let ll = api.to_lonlat(f64::from(v[0] as f32), f64::from(v[1] as f32));
-                catch_ll.extend_from_slice(&ll[..2]);
+                net.catch_ll.extend_from_slice(&ll[..2]);
             }
             k += 2 * count;
         }
     }
-    let (mut hop_km, mut base_mul, mut rate_mul) = (vec![], vec![], vec![]);
     for (id, _, ss, _) in &lines {
         let (own, rate) =
             fares.multiplier(*id, api.line_fast(*id), api.is_ferry(*id), api.is_bus(*id));
         for run in 0..2 {
             let hops = api.line_stop_s(*id, run);
             for k in 0..ss.len() {
-                hop_km.push(if k + 1 < hops.len() {
+                net.hop_km.push(if k + 1 < hops.len() {
                     ((hops[k + 1] - hops[k]) / 1000.).max(0.) as f32
                 } else {
                     0.
                 });
-                base_mul.push(own);
-                rate_mul.push(rate);
+                net.base_mul.push(own);
+                net.rate_mul.push(rate);
             }
         }
     }
-    let to_curve = |v: &Value| {
-        v["curve"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x.as_f64().unwrap() as f32)
-            .collect::<Vec<_>>()
-    };
-    let scalar = |v: &Value, k: &str| v[k].as_f64().unwrap() as f32;
-    if span.iter().all(|&v| v == 1.) {
-        span.clear();
+    if span.iter().any(|&v| v != 1.) {
+        net.span = span;
     }
-    prof::mark("solve: network arrays");
-    open_stage(0.07);
-    let header = &world.header;
+    Ok(net)
+}
+/// The regional market given network `net` and the market fares (`regional::open` opened it).
+fn set_market(m: &mut Intercity, net: &Net, fares: &super::fares::Fares) -> Result<(), String> {
+    let scalar = |v: &Value, k: &str| v[k].as_f64().unwrap() as f32;
+    let regional = &fares.market;
+    m.set_fare_weight(scalar(regional, "weight"))?;
+    m.set_fare_factors(&regional["factors"].to_string())?;
+    m.set_complexes(&net.complexes);
+    m.set_upgrades(&net.upgrades);
+    m.set_terms(&net.terms.0, &net.terms.1, &net.terms.2);
+    m.set_passages(&net.passages);
+    m.set_span(&net.span);
+    m.set_bus_ll(&net.catch_n, &net.catch_ll);
+    m.set_back_stops(&net.reverse);
+    m.set_network_ll(&net.ll, &net.counts, &net.stops, &net.times, &net.tph, &net.cars)?;
+    m.set_fares(scalar(regional, "base"), scalar(regional, "rate"), &net.hop_km)?;
+    m.set_fare_mul(&net.rate_mul)?;
+    m.set_base_mul(&net.base_mul)?;
+    m.set_fare_curve(&curve_of(regional))?;
+    Ok(())
+}
+fn curve_of(v: &Value) -> Vec<f32> {
+    v["curve"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap() as f32)
+        .collect()
+}
+/// What `solve_net` leaves: each period's figures, and the populations it solved (each city's
+/// commuters and outings, in the packs' order, and the market) for their trip rows.
+struct Solved {
+    results: Vec<Value>,
+    cities: Vec<(DemandApi, Everyday)>,
+    market: Option<Intercity>,
+}
+/// Which periods `solve_net` keeps once accounted for: the cities' whose zone `.0` says, the
+/// market's when `.1`.
+type Keeps<'a> = (&'a dyn Fn(&str) -> bool, bool);
+/// Periods `periods` of the populations of `packs` (cities `frames`) and the market `open_market`
+/// opens (None: no market), on network `net`, into `account` when given; `progress` is the share of
+/// the open's rounds this solve is (start, length).
+#[allow(clippy::too_many_arguments)]
+fn solve_net(
+    net: &Net,
+    header: &Value,
+    fares: &super::fares::Fares,
+    packs: &[&LocalPack],
+    frames: &[(String, Frame)],
+    periods: &[usize],
+    open_market: impl FnOnce() -> Result<Option<Intercity>, String>,
+    mut account: Option<&mut super::passenger_account::Forecast>,
+    geo: Option<&crate::demand_zones::Geography>,
+    keeps: Keeps,
+    progress: (f32, f32),
+) -> Result<Solved, String> {
+    let scalar = |v: &Value, k: &str| v[k].as_f64().unwrap() as f32;
     // each city's two populations, built on a thread of its own while this one opens the market
     let build = |pack: &LocalPack, id: String, frame: Frame| -> Result<(DemandApi, Everyday), String> {
         let project = |points: &[f64]| -> Vec<f32> {
@@ -808,12 +868,12 @@ fn solve_on(
                 })
                 .collect()
         };
-        let xy = project(&ll_all);
-        let catch_xy = project(&catch_ll);
+        let xy = project(&net.ll);
+        let catch_xy = project(&net.catch_ll);
         let sites = attractions(&id, &frame);
         #[cfg(test)]
         if let Ok(path) = std::env::var("WORLD_NETWORK_EXPORT") {
-            let packed = json!({"attractions":sites,"xy":xy,"ll":ll_all,"counts":counts,"stops":stops,"back":reverse,"times":times,"tph":tph,"cars":cars,"complexes":complexes,"upgrades":upgrades,"passages":passages,"span":span,"tram":tram,"ferry":ferry,"catchN":catch_n,"catchXY":catch_xy,"catchLL":catch_ll,"hopKm":hop_km,"baseMul":base_mul,"rateMul":rate_mul,"localFare":fares.local,"marketFare":fares.market,"rawFare":fares.raw,"country":pack.country});
+            let packed = json!({"attractions":sites,"xy":xy,"ll":net.ll,"counts":net.counts,"stops":net.stops,"back":net.reverse,"times":net.times,"tph":net.tph,"cars":net.cars,"complexes":net.complexes,"upgrades":net.upgrades,"passages":net.passages,"span":net.span,"tram":net.tram,"ferry":net.ferry,"catchN":net.catch_n,"catchXY":catch_xy,"catchLL":net.catch_ll,"hopKm":net.hop_km,"baseMul":net.base_mul,"rateMul":net.rate_mul,"localFare":fares.local,"marketFare":fares.market,"rawFare":fares.raw,"country":pack.country});
             std::fs::write(path, packed.to_string()).map_err(|e| e.to_string())?;
         }
         let mut solver = DemandApi::new(&pack.header, &pack.cells)?;
@@ -828,69 +888,50 @@ fn solve_on(
         solver.set_fare_weight(wallet)?;
         outings.set_fare_weight(wallet)?;
         solver.set_chunked(true);
-        solver.set_complexes(&complexes);
-        outings.set_complexes(&complexes);
-        solver.set_upgrades(&upgrades);
-        outings.set_upgrades(&upgrades);
+        solver.set_complexes(&net.complexes);
+        outings.set_complexes(&net.complexes);
+        solver.set_upgrades(&net.upgrades);
+        outings.set_upgrades(&net.upgrades);
+        let terms = &net.terms;
         solver.set_terms(&terms.0, &terms.1, &terms.2);
         outings.set_terms(&terms.0, &terms.1, &terms.2);
-        solver.set_passages(&passages);
-        outings.set_passages(&passages);
-        solver.set_span(&span);
-        outings.set_span(&span);
-        solver.set_tram_lines(&tram);
-        solver.set_bus(&catch_n, &catch_xy);
-        outings.set_bus(&catch_n, &catch_xy);
-        solver.set_back_stops(&reverse);
-        outings.set_back_stops(&reverse);
-        solver.set_network(&xy, &counts, &stops, &times, &tph, &cars)?;
-        outings.set_network(&xy, &counts, &stops, &times, &tph, &cars)?;
+        solver.set_passages(&net.passages);
+        outings.set_passages(&net.passages);
+        solver.set_span(&net.span);
+        outings.set_span(&net.span);
+        solver.set_tram_lines(&net.tram);
+        solver.set_bus(&net.catch_n, &catch_xy);
+        outings.set_bus(&net.catch_n, &catch_xy);
+        solver.set_back_stops(&net.reverse);
+        outings.set_back_stops(&net.reverse);
+        solver.set_network(&xy, &net.counts, &net.stops, &net.times, &net.tph, &net.cars)?;
+        outings.set_network(&xy, &net.counts, &net.stops, &net.times, &net.tph, &net.cars)?;
         let (base, rate) = (scalar(local, "base"), scalar(local, "rate"));
-        solver.set_fares(base, rate, &hop_km)?;
-        outings.set_fares(base, rate, &hop_km)?;
-        solver.set_fare_mul(&rate_mul)?;
-        outings.set_fare_mul(&rate_mul)?;
-        solver.set_base_mul(&base_mul)?;
-        outings.set_base_mul(&base_mul)?;
-        let curve = to_curve(local);
+        solver.set_fares(base, rate, &net.hop_km)?;
+        outings.set_fares(base, rate, &net.hop_km)?;
+        solver.set_fare_mul(&net.rate_mul)?;
+        outings.set_fare_mul(&net.rate_mul)?;
+        solver.set_base_mul(&net.base_mul)?;
+        outings.set_base_mul(&net.base_mul)?;
+        let curve = curve_of(local);
         solver.set_fare_curve(&curve)?;
         outings.set_fare_curve(&curve)?;
         let transfer = scalar(local, "transfer");
         solver.set_transfer_fare(transfer)?;
         outings.set_transfer_fare(transfer)?;
-        outings.set_ferry(&ferry)?;
+        outings.set_ferry(&net.ferry)?;
         Ok((solver, outings))
-    };
-    let open_market = || -> Result<Option<Intercity>, String> {
-        let Some((index, drives, zones)) = market_input else {
-            return Ok(None);
-        };
-        let mut m = super::regional::open(index, drives, zones)?;
-        let regional = &fares.market;
-        m.set_fare_weight(scalar(regional, "weight"))?;
-        m.set_fare_factors(&regional["factors"].to_string())?;
-        m.set_complexes(&complexes);
-        m.set_upgrades(&upgrades);
-        m.set_terms(&terms.0, &terms.1, &terms.2);
-        m.set_passages(&passages);
-        m.set_span(&span);
-        m.set_bus_ll(&catch_n, &catch_ll);
-        m.set_back_stops(&reverse);
-        m.set_network_ll(&ll_all, &counts, &stops, &times, &tph, &cars)?;
-        m.set_fares(scalar(regional, "base"), scalar(regional, "rate"), &hop_km)?;
-        m.set_fare_mul(&rate_mul)?;
-        m.set_base_mul(&base_mul)?;
-        m.set_fare_curve(&to_curve(regional))?;
-        Ok(Some(m))
     };
     let (cities, market) = std::thread::scope(|scope| {
         let build = &build;
         let builders: Vec<_> = packs
             .iter()
             .zip(frames.iter().cloned())
-            .map(|(pack, (id, frame))| scope.spawn(move || build(pack, id, frame)))
+            .map(|(&pack, (id, frame))| scope.spawn(move || build(pack, id, frame)))
             .collect();
-        let market = open_market();
+        let market = open_market().and_then(|m| {
+            m.map(|mut m| set_market(&mut m, net, fares).map(|_| m)).transpose()
+        });
         let cities = builders
             .into_iter()
             .map(|b| b.join().unwrap_or_else(|_| Err("Perhitungan perjalanan terputus".into())))
@@ -902,34 +943,35 @@ fn solve_on(
     prof::mark("solve: city solvers and market (parallel)");
     open_stage(0.09);
     if let Some(account) = account.as_deref_mut() {
-        account.set_layout(
-            &packs
-                .iter()
-                .map(|p| {
-                    serde_json::from_str::<Value>(&p.header).unwrap()["city"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string()
-                })
-                .collect::<Vec<_>>(),
-        );
+        account.set_layout(&frames.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
         if let Some(geo) = geo {
             let mut prices = std::collections::BTreeMap::new();
-            for (id, _, served, _) in &lines {
-                let zones = served
+            let mut at = 0;
+            for (&id, &n) in net.line_ids.iter().zip(&net.counts) {
+                let zones = net.stops[at..at + n as usize]
                     .iter()
-                    .map(|s| {
-                        let i = 2 * ix[s] as usize;
-                        geo.zone(ll_all[i], ll_all[i + 1])
+                    .map(|&s| {
+                        let i = 2 * s as usize;
+                        geo.zone(net.ll[i], net.ll[i + 1])
                     })
                     .collect();
-                account.line_zones(*id, zones, &fares, &mut prices);
+                account.line_zones(id, zones, fares, &mut prices);
+                at += n as usize;
             }
         }
     }
     prof::mark("solve: account layout");
     open_stage(SETUP_SHARE);
-    let runs = run_periods(&mut cities, market.as_mut(), periods, reports());
+    let runs = if cities.is_empty() && market.is_none() {
+        // no population (the lines no population reaches): nobody rides
+        let zero = vec![0.; net.hop_km.len()];
+        periods
+            .iter()
+            .map(|_| (Ok(PeriodRun { free_board: zero.clone(), rounds_board: zero.clone() }), vec![]))
+            .collect()
+    } else {
+        run_periods(&mut cities, market.as_mut(), periods, reports(), progress)
+    };
     prof::mark("solve: periods' rounds (parallel)");
     // Each period is accounted for as when the periods were solved in turn: the populations hold
     // it and the periods before it that were kept, none after it (`transfers_day` reads them all).
@@ -974,13 +1016,13 @@ fn solve_on(
         let regional_board = market.as_ref().map(|m| m.board(period)).unwrap_or_default();
         boardings += regional_board.into_iter().map(f64::from).sum::<f64>();
         results.push(
-        json!({"period":period,"lines":lines.len(),"stations":ix.len(),"rounds":work[0],"commuteRail":work[2],"outingsRail":other[2],"regionalRail":regional[2],"regionalTrips":regional[1],"trips":work[1]+other[1]+regional[1],"rail":work[2]+other[2]+regional[2],"walk":work[3]+other[3]+regional[3],"unserved":work[13]+other[13],"boardings":boardings}),
+        json!({"period":period,"lines":net.line_ids.len(),"stations":net.stations(),"rounds":work[0],"commuteRail":work[2],"outingsRail":other[2],"regionalRail":regional[2],"regionalTrips":regional[1],"trips":work[1]+other[1]+regional[1],"rail":work[2]+other[2]+regional[2],"walk":work[3]+other[3]+regional[3],"unserved":work[13]+other[13],"boardings":boardings}),
     );
         if let Some(account) = account.as_deref_mut() {
             // cars parked: the home-end commuters riding to a car park, both ways, halved
             for (solver, _) in &cities {
                 for (i, v) in solver.parked_riders(period, trainworld_sim::demand::days::AVERAGE).into_iter().enumerate() {
-                    if let Some(&node) = nodes.get(i) {
+                    if let Some(&node) = net.nodes.get(i) {
                         account.add_parked(node, f64::from(v) / 2.);
                     }
                 }
@@ -991,28 +1033,100 @@ fn solve_on(
                 market.as_ref(),
                 &free_board,
                 &rounds_board,
-                &lines.iter().map(|l| l.0).collect::<Vec<_>>(),
-                &counts,
-                &hop_km,
-                &base_mul,
-                &rate_mul,
+                &net.line_ids,
+                &net.counts,
+                &net.hop_km,
+                &net.base_mul,
+                &net.rate_mul,
                 &fares.market,
             )?;
         }
         for (i, (work, other)) in cities.iter_mut().enumerate() {
-            if cells.as_ref().is_some_and(|c| c.keeps(&frames[i].0)) {
+            if (keeps.0)(&frames[i].0) {
                 continue;
             }
             work.forget_period(period);
             other.forget_period(period);
         }
-        if cells.is_none() {
+        if !keeps.1 {
             if let Some(m) = market.as_mut() {
                 m.forget_period(period);
             }
         }
     }
     prof::mark("solve: summaries + account periods");
+    Ok(Solved { results, cities, market })
+}
+fn solve(
+    save: &[u8],
+    packs: &[LocalPack],
+    periods: &[usize],
+    market_input: Option<MarketInput>,
+    account: Option<&mut super::passenger_account::Forecast>,
+    geo: Option<&crate::demand_zones::Geography>,
+    // the zone whose trip rows to write, and whether with each filter purpose's (`trip_cells`)
+    cells: Option<TripRows>,
+) -> Result<Vec<Value>, String> {
+    prof::mark("before solve");
+    let mut world = World::open(save).ok_or("Simpanan tidak dapat dibaca")?;
+    install_streets(&mut world, packs)?;
+    prof::mark("solve: open save + install streets");
+    solve_on(&mut world, packs, periods, market_input, account, geo, cells)
+}
+/// Every pack's street speeds into `world` (its buses timed on them), as the solve needs them.
+fn install_streets(world: &mut World, packs: &[LocalPack]) -> Result<(), String> {
+    let headers = packs
+        .iter()
+        .map(|p| serde_json::from_str::<Value>(&p.header))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    super::city_surface::install_all_streets(
+        &mut world.api,
+        headers.iter().zip(packs).map(|(h, p)| (h, &p.cells[..])),
+    );
+    Ok(())
+}
+/// `solve` on `world`, the save as opened with every pack's streets in (`install_streets`), the
+/// whole network as one: the reference the clock's solve by clusters (`clusters::solve`) matches.
+#[allow(clippy::too_many_arguments)]
+fn solve_on(
+    world: &mut World,
+    packs: &[LocalPack],
+    periods: &[usize],
+    market_input: Option<MarketInput>,
+    account: Option<&mut super::passenger_account::Forecast>,
+    geo: Option<&crate::demand_zones::Geography>,
+    // the zone whose trip rows to write, and whether with each filter purpose's (`trip_cells`)
+    cells: Option<TripRows>,
+) -> Result<Vec<Value>, String> {
+    let first = packs.first().ok_or("Paket kota tidak tersedia")?;
+    let fares = super::fares::Fares::read(&world.header["fares"], &first.country);
+    let frames = pack_frames(packs)?;
+    let empty = std::collections::BTreeMap::new();
+    let before = account.as_deref().map_or(&empty, |a| a.parked_before()).clone();
+    let net = network(&mut world.api, &world.header, &fares, &before)?;
+    prof::mark("solve: network arrays");
+    open_stage(0.07);
+    let keeps = |zone: &str| cells.as_ref().is_some_and(|c| c.keeps(zone));
+    let packs: Vec<&LocalPack> = packs.iter().collect();
+    let open_market = || -> Result<Option<Intercity>, String> {
+        market_input
+            .map(|(index, drives, zones)| super::regional::open(index, drives, zones))
+            .transpose()
+    };
+    let Solved { results, cities, market } = solve_net(
+        &net,
+        &world.header,
+        &fares,
+        &packs,
+        &frames,
+        periods,
+        open_market,
+        account,
+        geo,
+        (&keeps, cells.is_some()),
+        (0., 1.),
+    )?;
     match cells {
         Some(TripRows::Into(id, by_purpose, out)) => {
             *out = zone_trip_rows(id, by_purpose, &frames, &cities, market.as_ref())?;
@@ -1020,7 +1134,7 @@ fn solve_on(
         Some(TripRows::Later(pending)) => {
             let fill = Fill(pending);
             let regional = Regional(market);
-            let world_frame = api.world().net.frame();
+            let world_frame = world.api.world().net.frame();
             // a failed spawn drops `fill`, which tells the waiting lenses
             let _ = std::thread::Builder::new()
                 .name("trip-rows".into())
@@ -1030,7 +1144,7 @@ fn solve_on(
                     fill.put(rows.map(|zones| {
                         zones
                             .into_iter()
-                            .map(|(zone, rows)| (zone, pack_cells(world_frame, &rows)))
+                            .map(|(zone, rows)| (zone, pack_cells(world_frame, &rows).into()))
                             .collect()
                     }))
                 });
@@ -1192,6 +1306,9 @@ struct CachedForecast {
     /// every zone's filter purpose rows (`trip_cells::purpose_rows`): the Home, Destination and
     /// Total trips lenses
     cells: std::sync::Arc<PendingRows>,
+    /// the network's demand clusters as solved (`clusters`): the next network's keeps those it
+    /// has unchanged
+    clusters: Vec<std::sync::Arc<clusters::ClusterSolve>>,
 }
 /// The last solves, most recent first: the network in hand and the one before (an edit undone
 /// reads its forecast again).
@@ -1328,25 +1445,14 @@ impl Inputs {
         ) {
             f.set_parked_before(last.parked_all().clone());
         }
-        let rows = std::sync::Arc::new(PendingRows::default());
-        let zones: Vec<_> = self.markets.iter().map(String::as_str).collect();
-        let market = (!zones.is_empty()).then_some((
-            self.index.as_slice(),
-            self.drives.as_slice(),
-            zones.as_slice(),
-        ));
         let solving = Raised::new(&CACHE_SOLVING, true);
-        solve_on(
-            world,
-            &self.packs,
-            &[0, 1, 2, 3, 4],
-            market,
-            forecast.as_mut(),
-            Some(&self.geo),
-            Some(TripRows::Later(rows.clone())),
-        )?;
+        // T-326: by clusters, those of the networks kept that this one has unchanged read again
+        let before = forecast.as_ref().map(|f| f.parked_before().clone()).unwrap_or_default();
+        let kept: Vec<_> = cache.iter().flat_map(|c| c.clusters.iter().cloned()).collect();
+        let clusters::Solve { forecast: whole, rows, clusters } =
+            clusters::solve(self, world, &kept, before)?;
         drop(solving);
-        let forecast = forecast.map(std::sync::Arc::new);
+        let forecast = forecast.map(|_| std::sync::Arc::new(whole));
         cache.insert(
             0,
             CachedForecast {
@@ -1356,6 +1462,7 @@ impl Inputs {
                 files: self.files.clone(),
                 forecast: forecast.clone(),
                 cells: rows.clone(),
+                clusters,
             },
         );
         cache.truncate(KEPT_SOLVES);
@@ -1426,6 +1533,7 @@ pub extern "system" fn Java_world_nativegame_NativeRidership_estimate(
     env.new_string(result.to_string())
         .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
+mod clusters;
 #[cfg(test)]
 mod legacy;
 #[cfg(test)]
